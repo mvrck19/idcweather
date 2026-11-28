@@ -225,10 +225,10 @@ const plural = n => (n === 1 ? '' : 's');
 const ahead = n => (n === 0 ? 'the same day' : `${n} day${plural(n)} ahead`);
 const cell = (tag, content) => Object.assign(document.createElement(tag), { textContent: content });
 
-// "Nov 16 – 22" or "16–22 Nov", in the visitor's own date format
+// "16–22 Nov": English dates, like the rest of the page
 function period(start, end) {
   const day = iso => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); };
-  return new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' }).formatRange(day(start), day(end));
+  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).formatRange(day(start), day(end));
 }
 
 function showComparison(result, dates, filled) {
@@ -286,7 +286,7 @@ function showScores({ models }) {
 function dayLabel(date, i) {
   if (i === 0) return 'Today';
   const [y, m, d] = date.split('-').map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short' });
+  return new Date(y, m - 1, d).toLocaleDateString('en-GB', { weekday: 'short' });
 }
 
 function render(f, name) {

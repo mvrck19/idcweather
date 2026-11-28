@@ -7,7 +7,7 @@ Run it from the idcweather folder on this PC, after "aws login":
   https://weather.panoulis.dev   the weather page (web\) and its API (weather_api.py)
   https://run.panoulis.dev       the running site (..\running_hours_web)
   https://bright.panoulis.dev    the DDCBright site (..\ddcbright\docs)
-  https://panoulis.dev           the home page (..\coming-soon); www.panoulis.dev redirects there
+  https://panoulis.dev           the portfolio (..\coming-soon); www.panoulis.dev redirects there
 
 Every address must point to the server's static IP first (A records at Porkbun, and no AAAA records
 elsewhere): the script checks and stops otherwise, because Caddy can only get an HTTPS certificate for
@@ -110,7 +110,7 @@ try {
     $sites = @{
         weather = @{ From = (Join-Path $repo 'web'); Files = @('index.html', 'app.js', 'fonts') }
         run     = @{ From = $RunningSite; Files = @('index.html', 'app.js', 'rules.js', 'fonts') }
-        home    = @{ From = $Homepage; Files = @('index.html') }
+        home    = @{ From = $Homepage; Files = @('index.html', 'img') }
         bright  = @{ From = (Join-Path $Ddcbright 'docs'); Files = @('index.html', 'img') }
     }
     foreach ($name in $sites.Keys) {

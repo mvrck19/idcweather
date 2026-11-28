@@ -195,7 +195,7 @@ test.describe('switching to the most accurate models', () => {
     await expect(page.locator('#days .rain')).toHaveText(Array(7).fill('3.1 mm'));  // ICON's rain
     await expect(page.locator('#source')).toContainText(
       'Each day comes from the models that were most accurate that many days ahead');
-    await expect(page.locator('#source')).toContainText(/judged against ERA5 weather records for Nov 16\s*–\s*22/);
+    await expect(page.locator('#source')).toContainText(/judged against ERA5 weather records for 16\s*–\s*22 Nov\./);
   });
 
   test('shows which model each day comes from', async ({ page }) => {
