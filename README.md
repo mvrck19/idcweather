@@ -187,14 +187,14 @@ CI builds, smoke-tests and publishes the image to `ghcr.io/mvrck19/idcweather-ap
 
 ## Server
 
-https://weather.panoulis.dev (the page and the API), https://run.panoulis.dev (the running site, [running_hours_web](https://github.com/mvrck19/running_hours_web)) and https://panoulis.dev (the home page, [coming-soon](https://github.com/mvrck19/coming-soon)) run on the same AWS Lightsail server as the jobs board (instance `debian`, eu-central-1), behind Caddy. Deploy all of them from this folder, after `aws login`:
+https://weather.panoulis.dev (the page and the API), https://run.panoulis.dev (the running site, [running_hours_web](https://github.com/mvrck19/running_hours_web)), https://bright.panoulis.dev (the DDCBright site, [ddcbright](https://github.com/mvrck19/ddcbright) `docs/`) and https://panoulis.dev (the home page, [coming-soon](https://github.com/mvrck19/coming-soon)) run on the same AWS Lightsail server as the jobs board (instance `debian`, eu-central-1), behind Caddy. Deploy all of them from this folder, after `aws login`:
 
     powershell -ExecutionPolicy Bypass -File deploy\lightsail\deploy.ps1
 
 It checks that every address points to the server, uploads the API and the three sites, and checks each address. On the server ([deploy/lightsail/setup.sh](deploy/lightsail/setup.sh)):
 
 - **API:** `weather-api.service`, as the user `weather`, on 127.0.0.1:8090; each release in `/opt/weather/releases/` with its own Python venv, `/opt/weather/current` pointing to the live one (the previous one is kept). Logs: `sudo journalctl -u weather-api -f`.
-- **Sites:** `/srv/sites/{weather,run,home}`.
+- **Sites:** `/srv/sites/{weather,run,bright,home}`.
 - **Caddy:** starts from `/etc/caddy/main.caddy`, which imports the jobs board's `/etc/caddy/Caddyfile` (rewritten by its `jobs-login`) and `/etc/caddy/sites/panoulis.caddy` (these sites).
 
 ## Website

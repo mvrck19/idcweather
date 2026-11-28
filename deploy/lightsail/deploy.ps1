@@ -6,6 +6,7 @@ Run it from the idcweather folder on this PC, after "aws login":
 
   https://weather.panoulis.dev   the weather page (web\) and its API (weather_api.py)
   https://run.panoulis.dev       the running site (..\running_hours_web)
+  https://bright.panoulis.dev    the DDCBright site (..\ddcbright\docs)
   https://panoulis.dev           the home page (..\coming-soon); www.panoulis.dev redirects there
 
 Every address must point to the server's static IP first (A records at Porkbun, and no AAAA records
@@ -13,7 +14,7 @@ elsewhere): the script checks and stops otherwise, because Caddy can only get an
 an address that reaches it. The jobs board's own setup is left alone (see setup.sh).
 
 Options: -Instance and -Region name the Lightsail instance; -Domain the main address; -RunningSite and
--Homepage the other projects' folders; -Anyway deploys even if some addresses don't point to the server
+-Homepage and -Ddcbright the other projects' folders; -Anyway deploys even if some addresses don't point to the server
 yet (Caddy gets their certificates by itself once they do; their checks are skipped).
 #>
 param(
@@ -22,6 +23,7 @@ param(
     [string]$Domain = 'panoulis.dev',
     [string]$RunningSite = '..\running_hours_web',
     [string]$Homepage = '..\coming-soon',
+    [string]$Ddcbright = '..\ddcbright',
     [switch]$Anyway
 )
 $ErrorActionPreference = 'Stop'
@@ -41,6 +43,7 @@ if (-not (Test-Path $tarExe)) { throw "$tarExe not found" }
 $awsExe = (Get-Command aws -CommandType Application | Select-Object -First 1).Source
 $RunningSite = (Resolve-Path $RunningSite).Path
 $Homepage = (Resolve-Path $Homepage).Path
+$Ddcbright = (Resolve-Path $Ddcbright).Path
 
 function Aws([string[]]$a) {
     $out = & $awsExe @a --region $Region --output json
@@ -48,7 +51,7 @@ function Aws([string[]]$a) {
     if ($out) { ($out | Out-String) | ConvertFrom-Json }
 }
 
-$hosts = @($Domain, "www.$Domain", "weather.$Domain", "run.$Domain")
+$hosts = @($Domain, "www.$Domain", "weather.$Domain", "run.$Domain", "bright.$Domain")
 $tmp = Join-Path $env:TEMP 'panoulis-deploy'
 if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 New-Item -ItemType Directory $tmp | Out-Null
@@ -108,6 +111,7 @@ try {
         weather = @{ From = (Join-Path $repo 'web'); Files = @('index.html', 'app.js', 'fonts') }
         run     = @{ From = $RunningSite; Files = @('index.html', 'app.js', 'rules.js', 'fonts') }
         home    = @{ From = $Homepage; Files = @('index.html') }
+        bright  = @{ From = (Join-Path $Ddcbright 'docs'); Files = @('index.html', 'img') }
     }
     foreach ($name in $sites.Keys) {
         $dest = New-Item -ItemType Directory (Join-Path $bundle "sites\$name")
@@ -144,6 +148,12 @@ run.$Domain {
 	root * /srv/sites/run
 	file_server
 }
+
+bright.$Domain {
+	encode zstd gzip
+	root * /srv/sites/bright
+	file_server
+}
 "@
     $tgz = Join-Path $tmp 'bundle.tgz'
     & $tarExe -czf $tgz -C $bundle .
@@ -165,6 +175,7 @@ run.$Domain {
         "https://weather.$Domain/"                                    = '200'
         "https://weather.$Domain/hourly-forecast?lat=37.98&lon=23.73" = '200'
         "https://run.$Domain/"                                        = '200'
+        "https://bright.$Domain/"                                     = '200'
         "https://jobs.$Domain/"                                       = '401'  # the jobs board, still behind its login
     }
     $failed = @()
@@ -181,7 +192,7 @@ run.$Domain {
         if ($code -eq $checks[$url]) { Write-Host "$code $url" } else { Write-Warning "$url answered '$code', expected $($checks[$url])"; $failed += $url }
     }
     if ($failed) { throw 'Some addresses did not answer as expected: see above.' }
-    Write-Host "`nDone: https://$Domain, https://weather.$Domain, https://run.$Domain" -ForegroundColor Green
+    Write-Host "`nDone: https://$Domain, https://weather.$Domain, https://run.$Domain, https://bright.$Domain" -ForegroundColor Green
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
