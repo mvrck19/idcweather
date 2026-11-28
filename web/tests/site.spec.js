@@ -16,27 +16,37 @@ const FORECAST = {
 
 const PARIS = { name: 'Paris', admin1: 'Île-de-France', country: 'France', latitude: 48.85341, longitude: 2.3488 };
 
-// What the ranking API (weather_api.py) answers
-const RANKING = [
-  { id: 'ecmwf_ifs025', name: 'ECMWF IFS', overall: 0.4, temp: 0.31, precip: 0.12, wind: 0.77 },
-  { id: 'icon_seamless', name: 'DWD ICON Global', overall: 0.72, temp: 0.58, precip: 0.2, wind: 1.38 },
-  { id: 'gfs_seamless', name: 'NOAA GFS', overall: 1.07, temp: 0.79, precip: 0.3, wind: 2.12 },
+// What the comparison API (weather_api.py) answers: results for each days ahead, from 0 to 7
+const MODELS = [
+  { id: 'ecmwf_ifs025', name: 'ECMWF IFS', also: [], temp: 0.31, rain: 1.4, wind: 1.9 },
+  { id: 'icon_seamless', name: 'DWD ICON Global', also: ['ICON Europe (7km)'], temp: 0.58, rain: 0.9, wind: 1.38 },
+  { id: 'gfs_seamless', name: 'NOAA GFS', also: [], temp: 0.79, rain: 1.1, wind: 2.12 },
 ];
-const ranked = (ranking = RANKING) => ({ lat: 51.51, lon: -0.13, days: 7, best: ranking[0], ranking, cached: false });
+const SAME_DAY = { temp: 'ecmwf_ifs025', rain: 'icon_seamless', wind: 'icon_seamless' };
+const LATER = { temp: 'gfs_seamless', rain: 'icon_seamless', wind: 'icon_seamless' };
+// The same-day winners for today, the `later` ones for every days ahead after that
+const compared = ({ sameDay = SAME_DAY, later = LATER, models = MODELS, laterModels = models } = {}) => ({
+  lat: 51.51, lon: -0.13, days: 7, start: '2026-11-16', end: '2026-11-22', referee: 'ERA5', units: {}, cached: false,
+  by_days_ahead: Array.from({ length: 8 }, (_, ahead) => (
+    { days_ahead: ahead, models: ahead ? laterModels : models, best: ahead ? later : sameDay })),
+});
 
-const BEST_HIGH = 30;  // the best model's highs, so tests can tell its days from the blend's
+// Each model's own highs (and a tenth of it as daily rain), so tests can tell where a value came from
+const MARK = { ecmwf_ifs025: 30, icon_seamless: 31, gfs_seamless: 32, icon_d2: 33 };
 
-// Plain requests get the blended forecast. ?models=<best>,best_match gets both side by side,
-// keys suffixed with the model ID (as Open-Meteo does), the best model covering only `covered` days.
-function forecastFor(url, covered = 7) {
+// Plain requests get the blended forecast. ?models=a,b,best_match gets them side by side, keys
+// suffixed with the model ID (as Open-Meteo does); covered[model] limits the days a model forecasts.
+function forecastFor(url, covered = {}) {
   const models = url.searchParams.get('models');
   if (!models) return FORECAST;
-  const best = models.split(',')[0];
   const daily = { time: FORECAST.daily.time };
-  for (const [key, values] of Object.entries(FORECAST.daily)) {
-    if (key === 'time') continue;
-    daily[`${key}_best_match`] = values;
-    daily[`${key}_${best}`] = values.map((v, i) => (i >= covered ? null : key === 'temperature_2m_max' ? BEST_HIGH : v));
+  for (const model of models.split(',')) {
+    for (const [key, values] of Object.entries(FORECAST.daily)) {
+      if (key === 'time') continue;
+      const own = { temperature_2m_max: MARK[model], precipitation_sum: MARK[model] / 10 }[key];
+      daily[`${key}_${model}`] = model === 'best_match' ? values
+        : values.map((v, i) => (i >= (covered[model] ?? values.length) ? null : own ?? v));
+    }
   }
   return { current: FORECAST.current, daily };
 }
@@ -168,44 +178,78 @@ test.describe('with mocked Open-Meteo', () => {
   });
 });
 
-test.describe('switching to the most accurate model', () => {
-  async function open(page, { ranking = RANKING, covered = 7, apiDelay = 0 } = {}) {
+test.describe('switching to the most accurate models', () => {
+  async function open(page, { covered = {}, apiDelay = 0, ...result } = {}) {
     await page.route(isForecast, r => r.fulfill({ json: forecastFor(new URL(r.request().url()), covered) }));
     await page.route(isRankingApi, async r => {
       await new Promise(done => setTimeout(done, apiDelay));
-      await r.fulfill({ json: ranked(ranking) });
+      await r.fulfill({ json: compared(result) });
     });
     await page.goto('/?lat=51.51&lon=-0.13&name=London');
   }
 
-  test('swaps in the most accurate model and says which', async ({ page }) => {
+  test('each day comes from the models most accurate that many days ahead', async ({ page }) => {
     await open(page);
-    await expect(page.locator('#days .hi')).toHaveText(Array(7).fill(new RegExp(`${BEST_HIGH}°`)));
-    await expect(page.locator('#source')).toContainText('ECMWF IFS, the most accurate of 3 models here over the past 7 days');
-    await expect(page.locator('#source')).toContainText('off by 0.3° on average');
+    // Today's highs from ECMWF (best on the day), later days' from GFS (best further ahead)
+    await expect(page.locator('#days .hi')).toHaveText([/30°/, ...Array(6).fill(/32°/)]);
+    await expect(page.locator('#days .rain')).toHaveText(Array(7).fill('3.1 mm'));  // ICON's rain
+    await expect(page.locator('#source')).toContainText(
+      'Each day comes from the models that were most accurate that many days ahead');
+    await expect(page.locator('#source')).toContainText(/judged against ERA5 weather records for 16\s*–\s*22 Nov\./);
   });
 
-  test('lists every model in the comparison', async ({ page }) => {
+  test('shows which model each day comes from', async ({ page }) => {
     await open(page);
-    await page.getByText('Compare all 3 models').click();
-    await expect(page.locator('#ranking tr')).toHaveCount(3);
-    await expect(page.locator('#ranking tr').first()).toContainText('ECMWF IFS');
-    await expect(page.locator('#ranking tr').first()).toContainText('0.3°');
+    await page.getByText('Which model for each day').click();
+    const rows = page.locator('#picks tr');
+    await expect(rows).toHaveCount(7);
+    await expect(rows.nth(0)).toContainText('Today');
+    await expect(rows.nth(0)).toContainText('the same day');
+    await expect(rows.nth(0)).toContainText('ECMWF IFS');
+    await expect(rows.nth(0)).toContainText('off by 0.31°');
+    await expect(rows.nth(1)).toContainText('1 day ahead');
+    await expect(rows.nth(1)).toContainText('NOAA GFS');
+    await expect(rows.nth(6)).toContainText('6 days ahead');
+    await expect(page.locator('#compare')).toContainText('compared with the ERA5 weather records');
   });
 
-  test('a short-range best model fills the later days from the blend', async ({ page }) => {
-    const iconD2First = [{ ...RANKING[0], id: 'icon_d2', name: 'ICON D2 (2km)' }, ...RANKING.slice(1)];
-    await open(page, { ranking: iconD2First, covered: 2 });
-    await expect(page.locator('#days .hi')).toHaveText([/30°/, /30°/, /15°/, /18°/, /18°/, /15°/, /14°/]);
-    await expect(page.locator('#source')).toContainText('ICON D2 (2km) only forecasts 2 days ahead, so later days use the blended forecast');
+  test("every model's misses, for the days ahead picked in the menu", async ({ page }) => {
+    await open(page, { laterModels: MODELS.slice(1) });
+    await page.getByText('Which model for each day').click();
+    const rows = page.locator('#ranking tr');
+    await expect(rows).toHaveCount(3);  // the same day
+    await expect(rows.nth(0).locator('.win')).toHaveText(['0.31°']);
+    await expect(rows.nth(1).locator('.win')).toHaveText(['0.90 mm', '1.38 km/h']);
+    await expect(rows.nth(1)).toContainText('same as ICON Europe (7km) here');
+
+    await page.locator('#ahead').selectOption({ label: '3 days ahead' });
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText('DWD ICON Global');
+  });
+
+  test("the blend fills days a winner's forecast doesn't reach", async ({ page }) => {
+    const iconD2 = { id: 'icon_d2', name: 'ICON D2 (2km)', also: [], temp: 0.2, rain: 2, wind: 3 };
+    await open(page, { later: { ...LATER, temp: 'icon_d2' }, laterModels: [...MODELS, iconD2], covered: { icon_d2: 2 } });
+    await expect(page.locator('#days .hi')).toHaveText([/30°/, /33°/, /15°/, /18°/, /18°/, /15°/, /14°/]);
+    await expect(page.locator('#source')).toContainText(
+      "Where a model's forecast doesn't reach that far, the blended forecast fills in.");
+  });
+
+  test('a tie takes that measure from the blend', async ({ page }) => {
+    const models = MODELS.map(m => ({ ...m, rain: 1.0 }));
+    await open(page, { sameDay: { ...SAME_DAY, rain: null }, later: { ...LATER, rain: null }, models });
+    await expect(page.locator('#days .hi').first()).toContainText('30°');
+    await expect(page.locator('#days .rain').nth(1)).toHaveText('4.2 mm');  // the blend's rain
+    await page.getByText('Which model for each day').click();
+    await expect(page.locator('#picks tr').first()).toContainText('Blend (tie)');
   });
 
   test('the forecast shows before the model comparison is ready', async ({ page }) => {
     await open(page, { apiDelay: 3000 });
     await expectLondonForecast(page);
     await expect(page.locator('#days .hi').first()).toContainText('16°');  // blended
-    await expect(page.locator('#source')).toContainText('Checking which model');
-    await expect(page.locator('#days .hi').first()).toContainText(`${BEST_HIGH}°`, { timeout: 6000 });
+    await expect(page.locator('#source')).toContainText('Checking which models');
+    await expect(page.locator('#days .hi').first()).toContainText(`${MARK.ecmwf_ifs025}°`, { timeout: 6000 });
   });
 
   test('if the ranking API is down, the blended forecast stays', async ({ page }) => {
@@ -217,7 +261,7 @@ test.describe('switching to the most accurate model', () => {
     await expect(page.locator('#compare')).toBeHidden();
   });
 
-  test('a late ranking for the previous city is ignored', async ({ page }) => {
+  test('a late comparison for the previous city is ignored', async ({ page }) => {
     await page.route(isGeocoding, r => {
       const london = new URL(r.request().url()).searchParams.get('name') === 'london';
       return r.fulfill({ json: { results: [london ? LONDON : PARIS] } });
@@ -226,7 +270,8 @@ test.describe('switching to the most accurate model', () => {
     await page.route(isRankingApi, async r => {
       const isLondon = new URL(r.request().url()).searchParams.get('lat') === '51.51';
       if (isLondon) await new Promise(done => setTimeout(done, 1500));  // London's answer arrives late
-      await r.fulfill({ json: ranked(isLondon ? RANKING : [RANKING[1], RANKING[0], RANKING[2]]) });
+      const allIcon = { temp: 'icon_seamless', rain: 'icon_seamless', wind: 'icon_seamless' };
+      await r.fulfill({ json: isLondon ? compared() : compared({ sameDay: allIcon, later: allIcon }) });
     });
 
     await page.goto('/');
@@ -234,11 +279,11 @@ test.describe('switching to the most accurate model', () => {
     await page.locator('#results button', { hasText: 'London' }).click();
     await page.locator('#q').fill('paris');
     await page.locator('#results button', { hasText: 'Paris' }).click();
-    await expect(page.locator('#source')).toContainText('DWD ICON Global, the most accurate');
+    await expect(page.locator('#days .hi')).toHaveText(Array(7).fill(/31°/));  // ICON's highs, Paris's answer
 
     await page.waitForTimeout(2000);  // London's late answer has now arrived
     await expect(page.locator('#place')).toHaveText('Paris');
-    await expect(page.locator('#source')).toContainText('DWD ICON Global, the most accurate');
+    await expect(page.locator('#days .hi')).toHaveText(Array(7).fill(/31°/));
   });
 });
 

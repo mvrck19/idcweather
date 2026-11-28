@@ -23,8 +23,8 @@ document.head.append(Object.assign(document.createElement('script'), {
   },
 }));
 
-// The model-ranking API (weather_api.py). ponytail: placeholder until it's deployed (step 5)
-const API_URL = isLocal ? 'http://127.0.0.1:8000' : 'https://weather-api.example.com';
+// The model-comparison API (weather_api.py): its own uvicorn locally, the same address when hosted
+const API_URL = isLocal ? 'http://127.0.0.1:8000' : '';
 
 // WMO weather codes, same mapping as the CLI
 const CODES = {
@@ -150,14 +150,15 @@ function getForecast(lat, lon, models) {
 
 let showSeq = 0;  // bumped per place, so answers for a previous place are dropped
 
-// Show the blended forecast straight away, then upgrade to the most accurate model
+// Show the blended forecast straight away, then switch to the most accurate models
 async function show(lat, lon, name) {
   const seq = ++showSeq;
   setStatus('Loading forecast…');
   $('compare').hidden = true;
-  $('source').textContent = 'Blended forecast. Checking which model has been most accurate here…';
+  $('source').textContent = 'Blended forecast. Checking which models have been most accurate here…';
+  let f;
   try {
-    const f = await getForecast(lat, lon);
+    f = await getForecast(lat, lon);
     if (seq !== showSeq) return;
     render(f, name);
     setStatus('');
@@ -167,19 +168,20 @@ async function show(lat, lon, name) {
     if (seq === showSeq) setStatus("Couldn't load the forecast. Check your connection and try again.");
     return;
   }
-  upgrade(lat, lon, name, seq);
+  upgrade(lat, lon, name, seq, f.current);
 }
 
 // If this fails, the blended forecast simply stays
-async function upgrade(lat, lon, name, seq) {
+async function upgrade(lat, lon, name, seq, current) {
   try {
-    const rank = await getJSON(`${API_URL}/best-model`, { lat, lon });
+    const result = await getJSON(`${API_URL}/best-model`, { lat, lon });
     if (seq !== showSeq) return;
-    const { best } = rank;
-    const [f, covered] = merge(await getForecast(lat, lon, `${best.id},best_match`), best.id);
+    const winners = result.by_days_ahead.flatMap(lead => Object.values(lead.best)).filter(Boolean);
+    const models = [...new Set([...winners, 'best_match'])];
+    const [daily, filled] = merge(await getForecast(lat, lon, models.join(',')), result);
     if (seq !== showSeq) return;
-    if (covered) render(f, name);
-    showComparison(rank, covered);
+    render({ current, daily }, name);  // "now" stays the blend's current conditions
+    showComparison(result, daily.time, filled);
   } catch (err) {
     console.error(err);
     report(err, 'best-model');
@@ -187,37 +189,104 @@ async function upgrade(lat, lon, name, seq) {
   }
 }
 
-// The best model and the blend arrive side by side, keys suffixed with the model ID.
-// Short-range models stop after a few days, so later days come from the blend.
-function merge(f, model) {
+// Which measure's winner supplies each forecast value. The icon follows the rain winner,
+// so it agrees with the rain shown next to it.
+const MEASURE_OF = {
+  weather_code: 'rain', temperature_2m_max: 'temp', temperature_2m_min: 'temp',
+  precipitation_sum: 'rain', wind_speed_10m_max: 'wind',
+};
+
+// The results to use for forecast day `day` (0 = today): those judged that many days ahead.
+// Days beyond the furthest that can be judged use the furthest-ahead results.
+const leadFor = (result, day) => result.by_days_ahead[Math.min(day, result.by_days_ahead.length - 1)];
+
+// The winners and the blend arrive side by side, keys suffixed with the model ID. Each day's value
+// comes from that day's winner for its measure (the blend after a tie), and from the blend where
+// the winner has no value because its forecast doesn't reach that far.
+function merge(f, result) {
   const daily = { time: f.daily.time };
+  let filled = false;
   for (const key of DAILY) {
-    const own = f.daily[`${key}_${model}`] || [], blend = f.daily[`${key}_best_match`] || [];
-    daily[key] = f.daily.time.map((_, i) => own[i] ?? blend[i] ?? null);
+    const blend = f.daily[`${key}_best_match`] || [];
+    daily[key] = f.daily.time.map((_, i) => {
+      const model = leadFor(result, i).best[MEASURE_OF[key]];
+      const own = model ? f.daily[`${key}_${model}`]?.[i] : null;
+      if (model && own == null) filled = true;
+      return own ?? blend[i] ?? null;
+    });
   }
-  const covered = (f.daily[`temperature_2m_max_${model}`] || []).filter(v => v != null).length;
-  return [{ current: f.current, daily }, covered];
+  return [daily, filled];
 }
 
-function showComparison({ best, ranking, days }, covered) {
-  const plural = n => (n === 1 ? '' : 's');
-  let text = `Forecast from ${best.name}, the most accurate of ${ranking.length} models here over the past ${days} day${plural(days)}.`;
-  if (best.temp != null) text += ` Its temperatures were off by ${best.temp.toFixed(1)}° on average.`;
-  if (!covered) text = `${best.name} has been the most accurate here, but it has no forecast for the coming days, so this is the blended forecast.`;
-  else if (covered < 7) text += ` ${best.name} only forecasts ${covered} day${plural(covered)} ahead, so later days use the blended forecast.`;
+const MEASURES = { temp: 'temperature', rain: 'rain', wind: 'wind' };
+const UNITS = { temp: '°', rain: ' mm', wind: ' km/h' };
+const listed = words => (words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`);
+const plural = n => (n === 1 ? '' : 's');
+const ahead = n => (n === 0 ? 'the same day' : `${n} day${plural(n)} ahead`);
+const cell = (tag, content) => Object.assign(document.createElement(tag), { textContent: content });
+
+// "16–22 Nov": English dates, like the rest of the page
+function period(start, end) {
+  const day = iso => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); };
+  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).formatRange(day(start), day(end));
+}
+
+function showComparison(result, dates, filled) {
+  const { start, end, referee } = result;
+  let text = `Each day comes from the models that were most accurate that many days ahead, judged against ${referee} weather records for ${period(start, end)}.`;
+  if (filled) text += " Where a model's forecast doesn't reach that far, the blended forecast fills in.";
   $('source').textContent = text;
 
-  const cell = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
-  const fixed = (v, unit, digits = 1) => (v == null ? '—' : `${v.toFixed(digits)}${unit}`);
-  $('ranking').replaceChildren(...ranking.map(m => {
+  // Which model each day's temperature, rain and wind come from
+  $('picks').replaceChildren(...dates.map((date, i) => {
+    const lead = leadFor(result, i);
+    const day = cell('th', dayLabel(date, i));
+    day.scope = 'row';
+    day.append(cell('small', ahead(lead.days_ahead)));
     const row = document.createElement('tr');
-    // Hourly rain errors are hundredths of a mm, so they need the extra digit
-    row.append(cell('th', m.name), cell('td', fixed(m.temp, '°')), cell('td', fixed(m.precip, ' mm', 2)), cell('td', fixed(m.wind, ' km/h')));
-    row.firstChild.scope = 'row';
+    row.append(day, ...Object.keys(MEASURES).map(key => {
+      const winner = lead.models.find(m => m.id === lead.best[key]);
+      if (!winner) return cell('td', lead.models.some(m => m[key] != null) ? 'Blend (tie)' : 'Blend');
+      const pick = cell('td', winner.name);
+      pick.append(cell('small', `off by ${winner[key].toFixed(2)}${UNITS[key]}`));
+      return pick;
+    }));
     return row;
   }));
-  $('model-count').textContent = ranking.length;
+
+  // Every model's misses, for the days-ahead picked in the menu
+  const menu = $('ahead');
+  menu.replaceChildren(...result.by_days_ahead.map(lead =>
+    Object.assign(document.createElement('option'), { value: lead.days_ahead, textContent: ahead(lead.days_ahead) })));
+  menu.onchange = () => showScores(result.by_days_ahead.find(lead => lead.days_ahead === Number(menu.value)));
+  showScores(result.by_days_ahead[0]);
+
+  $('compare-referee').textContent = referee;
+  $('compare-period').textContent = period(start, end);
   $('compare').hidden = false;
+}
+
+function showScores({ models }) {
+  const lowest = Object.fromEntries(Object.keys(MEASURES).map(key =>
+    [key, Math.min(...models.map(m => m[key]).filter(v => v != null))]));
+  $('ranking').replaceChildren(...models.map(m => {
+    const name = cell('th', m.name);
+    name.scope = 'row';
+    if (m.also?.length) name.append(cell('small', `same as ${listed(m.also)} here`));
+    const row = document.createElement('tr');
+    row.append(name, ...Object.keys(MEASURES).map(key => {
+      const miss = cell('td', m[key] == null ? '—' : `${m[key].toFixed(2)}${UNITS[key]}`);
+      miss.classList.toggle('win', m[key] === lowest[key]);
+      return miss;
+    }));
+    return row;
+  }));
+}
+
+function dayLabel(date, i) {
+  if (i === 0) return 'Today';
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString('en-GB', { weekday: 'short' });
 }
 
 function render(f, name) {
@@ -241,8 +310,7 @@ function render(f, name) {
     const lo = d.temperature_2m_min[i], hi = d.temperature_2m_max[i];
     const rain = d.precipitation_sum[i], wind = d.wind_speed_10m_max[i];
     const [icon, text] = describe(d.weather_code[i]);
-    const [y, m, day] = date.split('-').map(Number);
-    const label = i === 0 ? 'Today' : new Date(y, m - 1, day).toLocaleDateString(undefined, { weekday: 'short' });
+    const label = dayLabel(date, i);
     const bar = lo == null || hi == null ? '' : `<i style="left:${pct(lo)}%;width:${pct(hi) - pct(lo)}%"></i>`;
     return `<li>
       <span class="day">${label}</span>

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
 Weather Model Accuracy Checker
-Compares different weather forecast models to find the most accurate one for a given location.
+Finds which weather model has forecast temperature, rain and wind best for a given location,
+judged against the ERA5 weather records.
 """
 
 import requests
 import json
 import logging
 import os
+import time
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from statistics import mean
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List
 from concurrent.futures import ThreadPoolExecutor
 
 import typer
@@ -25,7 +27,7 @@ from rich import box
 
 console = Console()
 log = logging.getLogger(__name__)
-app = typer.Typer(help="Find the most accurate weather model for your location")
+app = typer.Typer(help="Find the most accurate weather models for your location")
 
 # Shared session for connection pooling across all API calls.
 # Open-Meteo answers bursts of parallel requests with 429; retry those (0s, then 1s backoff)
@@ -37,9 +39,8 @@ SESSION.mount("https://", HTTPAdapter(max_retries=Retry(
     respect_retry_after_header=False, raise_on_status=False,
 )))
 
-# Cache configuration
+# Saved comparisons, one per place. A comparison stays valid until ERA5 publishes newer records.
 CACHE_FILE = Path.home() / ".weather_model_cache.json"
-CACHE_EXPIRY_DAYS = 7
 
 
 def load_cache() -> Dict:
@@ -68,37 +69,21 @@ def get_cache_key(lat: float, lon: float) -> str:
     return f"{lat:.2f},{lon:.2f}"
 
 
-def get_cached_model(lat: float, lon: float, cache: Dict) -> Optional[Dict]:
-    """Get cached model result if valid (< 7 days old)."""
-    key = get_cache_key(lat, lon)
+def get_cached_result(lat: float, lon: float, cache: Dict, start: date, end: date) -> Optional[Dict]:
+    """The saved comparison for this place, if it covers exactly start..end.
 
-    if key not in cache:
-        return None
-
-    cached = cache[key]
-    cached_time = datetime.fromisoformat(cached.get("timestamp", "2000-01-01"))
-    age_days = (datetime.now() - cached_time).days
-
-    if age_days >= CACHE_EXPIRY_DAYS:
-        return None
-
-    return cached
+    Entries saved by older versions (without results per days ahead) never match, so they're ignored.
+    """
+    hit = cache.get(get_cache_key(lat, lon))
+    if hit and "by_days_ahead" in hit and (hit.get("start"), hit.get("end")) == (start.isoformat(), end.isoformat()):
+        return hit
+    return None
 
 
-def cache_model_result(lat: float, lon: float, model_id: str, model_name: str,
-                       overall_error: float, location_str: str) -> None:
-    """Cache the best model result for a location."""
+def cache_result(lat: float, lon: float, analysis: Dict, location_str: str) -> None:
+    """Save a comparison for this place, replacing any older one."""
     cache = load_cache()
-    key = get_cache_key(lat, lon)
-
-    cache[key] = {
-        "best_model_id": model_id,
-        "best_model_name": model_name,
-        "overall_error": overall_error,
-        "timestamp": datetime.now().isoformat(),
-        "location_str": location_str
-    }
-
+    cache[get_cache_key(lat, lon)] = {**analysis, "location_str": location_str}
     save_cache(cache)
 
 
@@ -112,49 +97,22 @@ def clear_cache() -> None:
 
 
 def show_cache() -> None:
-    """Display cached model results."""
-    cache = load_cache()
+    """Display saved comparisons."""
+    saved = {key: data for key, data in load_cache().items() if "by_days_ahead" in data}
 
-    if not cache:
+    if not saved:
         console.print("[yellow]Cache is empty[/yellow]")
         return
 
-    table = Table(title="Cached Weather Model Results", box=box.ROUNDED)
-    table.add_column("Location", style="cyan", width=35)
-    table.add_column("Best Model", style="green", width=20)
-    table.add_column("Error", justify="right", width=10)
-    table.add_column("Age", justify="right", width=10)
-    table.add_column("Status", justify="center", width=10)
-
-    for key, data in cache.items():
-        location = data.get("location_str", key)
-        model = data.get("best_model_name", "Unknown")
-        error = data.get("overall_error", 0)
-        timestamp = datetime.fromisoformat(data.get("timestamp", "2000-01-01"))
-        age_days = (datetime.now() - timestamp).days
-
-        # Determine status
-        if age_days >= CACHE_EXPIRY_DAYS:
-            status = "[red]Expired[/red]"
-            status_style = "dim"
-        else:
-            status = "[green]Valid[/green]"
-            status_style = ""
-
-        age_str = f"{age_days}d ago" if age_days > 0 else "Today"
-
-        table.add_row(
-            location,
-            model,
-            f"{error:.2f}",
-            age_str,
-            status,
-            style=status_style
-        )
+    table = Table(title="Saved Comparisons", box=box.ROUNDED)
+    table.add_column("Location", style="cyan")
+    table.add_column("Compared over", justify="right")
+    for key, data in saved.items():
+        table.add_row(data.get("location_str", key), f"{data['start']} to {data['end']}")
 
     console.print("\n", table, "\n")
     console.print(f"[dim]Cache file: {CACHE_FILE}[/dim]")
-    console.print(f"[dim]Cache expiry: {CACHE_EXPIRY_DAYS} days[/dim]")
+    console.print(f"[dim]A saved comparison is reused until {REFEREE_NAME} publishes newer records.[/dim]")
 
 
 def get_json(url: str, params: Dict, what: str, timeout: int = 30) -> Optional[Dict]:
@@ -177,40 +135,82 @@ def get_json(url: str, params: Dict, what: str, timeout: int = 30) -> Optional[D
     return None
 
 
-# Variables scored against actual weather, and the results key each one feeds
-SCORED_VARIABLES = {
-    "temperature_2m": "temp_errors",
-    "precipitation": "precip_errors",
-    "wind_speed_10m": "wind_errors",
-}
+# What's compared, and the hourly variable each measure comes from. Each measure gets its own
+# winner: misses in °C, mm and km/h are never added together.
+MEASURES = {"temp": "temperature_2m", "rain": "precipitation", "wind": "wind_speed_10m"}
+MEASURE_NAMES = {"temp": "temperature", "rain": "rain", "wind": "wind"}
+# Temperature and wind are compared hour by hour; rain as daily totals, the way forecasts show it
+MISS_UNITS = {"temp": "°C, average per hour", "rain": "mm, average per day", "wind": "km/h, average per hour"}
+
+# The referee: ERA5 weather records (ERA5-Land's finer grid where it has the variable). Global,
+# but published days late; Open-Meteo's metadata says up to when.
+REFEREE = "era5_seamless"
+REFEREE_NAME = "ERA5"
+ERA5_STATUS_URL = "https://archive-api.open-meteo.com/data/copernicus_era5/static/meta.json"
+_era5_status: Dict = {}
 
 
-def fetch_historical_forecast(lat: float, lon: float, start_date: str, end_date: str,
-                              models: List[str]) -> Optional[Dict]:
-    """Fetch what each model forecast for a past date range, all models in one request.
+def era5_last_day() -> Optional[date]:
+    """The last full day (UTC) the ERA5 records cover, or None if Open-Meteo can't say.
+
+    Remembered until Open-Meteo's next scheduled ERA5 update, which its metadata also gives.
+    """
+    if _era5_status and time.time() < _era5_status["recheck"]:
+        return _era5_status["day"]
+
+    meta = get_json(ERA5_STATUS_URL, {}, what="ERA5 data status", timeout=10)
+    try:
+        first_missing = datetime.fromtimestamp(meta["data_end_time"], timezone.utc)
+        recheck = meta["last_run_availability_time"] + meta["update_interval_seconds"]
+    except (TypeError, KeyError, ValueError, OverflowError, OSError):
+        return None
+    # data_end_time is the first hour without data, so the day before it is the last full one
+    _era5_status.update(day=first_missing.date() - timedelta(days=1), recheck=recheck)
+    return _era5_status["day"]
+
+
+# Past forecasts come from Open-Meteo's Previous Runs API, which keeps what each model said up to
+# 7 days before. 0 days ahead means the same day: the first hours of each model run.
+PAST_FORECASTS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+MAX_DAYS_AHEAD = 7  # the furthest back the Previous Runs API keeps forecasts
+DAYS_AHEAD = list(range(MAX_DAYS_AHEAD + 1))
+
+
+def past_variable(variable: str, days_ahead: int) -> str:
+    """The Previous Runs API's name for a variable as forecast `days_ahead` days earlier."""
+    return variable if days_ahead == 0 else f"{variable}_previous_day{days_ahead}"
+
+
+def fetch_past_forecasts(lat: float, lon: float, start_date: str, end_date: str,
+                         models: List[str]) -> Optional[Dict]:
+    """What each model forecast for a past date range, made 0 to 7 days ahead, in one request.
 
     With several models, Open-Meteo suffixes each variable with the model ID
-    (temperature_2m_gfs_seamless); models with no coverage there come back as nulls.
+    (temperature_2m_previous_day3_gfs_seamless); where a model has no data the values are nulls.
     """
-    return get_json("https://historical-forecast-api.open-meteo.com/v1/forecast", {
+    return get_json(PAST_FORECASTS_URL, {
         "latitude": lat,
         "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
-        "hourly": ",".join(SCORED_VARIABLES),
+        "hourly": ",".join(past_variable(variable, ahead) for variable in MEASURES.values() for ahead in DAYS_AHEAD),
         "models": ",".join(models),
-    }, what="historical forecasts")
+    }, what="past forecasts")
 
 
 def fetch_actual_weather(lat: float, lon: float, start_date: str, end_date: str) -> Optional[Dict]:
-    """Fetch the observed weather for a past date range from the Historical Weather API."""
+    """Fetch the ERA5 weather records for a past date range from the Historical Weather API.
+
+    ERA5 is asked for by name: the API's default mixes in ECMWF IFS, one of the models being judged.
+    """
     return get_json("https://archive-api.open-meteo.com/v1/archive", {
         "latitude": lat,
         "longitude": lon,
         "start_date": start_date,
         "end_date": end_date,
-        "hourly": ",".join(SCORED_VARIABLES),
-    }, what="actual weather")
+        "hourly": ",".join(MEASURES.values()),
+        "models": REFEREE,
+    }, what="ERA5 weather records")
 
 
 def calculate_mae(forecasted: List, actual: List) -> Optional[float]:
@@ -315,39 +315,92 @@ def select_location(locations: List[Dict]) -> Optional[Dict]:
             return None
 
 
-def fetch_forecast(lat: float, lon: float, model: str, forecast_type: str = "daily",
-                   duration: int = 7) -> Optional[Dict]:
-    """Fetch weather forecast using specific model from Open-Meteo API.
+BLEND = "best_match"  # Open-Meteo's blend of its models, used where no single model won
+
+# Forecast variables, and the measure whose winner supplies each one (None: always the blend).
+# The weather icon follows the rain winner, so it agrees with the rain shown next to it.
+DAILY_VARIABLES = {
+    "weather_code": "rain",
+    "temperature_2m_max": "temp",
+    "temperature_2m_min": "temp",
+    "precipitation_sum": "rain",
+    "wind_speed_10m_max": "wind",
+}
+HOURLY_VARIABLES = {
+    "weather_code": "rain",
+    "temperature_2m": "temp",
+    "precipitation": "rain",
+    "relative_humidity_2m": None,
+    "wind_speed_10m": "wind",
+    "is_day": None,
+}
+
+
+def winners_for_day(analysis: Dict, day: int) -> Dict[str, Optional[str]]:
+    """The winners to use for the forecast's day `day` (0 = today): those judged that many days ahead.
+
+    Days beyond the furthest that can be judged use the furthest-ahead winners.
+    """
+    by_days_ahead = analysis["by_days_ahead"]
+    return by_days_ahead[min(day, len(by_days_ahead) - 1)]["best"]
+
+
+def forecast_models(analysis: Dict) -> List[str]:
+    """The models to ask for: every winner once (Open-Meteo repeats keys for a repeated ID), plus the blend."""
+    winners = [model for lead in analysis["by_days_ahead"] for model in lead["best"].values() if model]
+    return list(dict.fromkeys([*winners, BLEND]))
+
+
+def combine_forecast(block: Dict, variables: Dict[str, Optional[str]], analysis: Dict) -> Dict:
+    """Take each value from its day's winner for that measure, and from the blend where there's none.
+
+    `block` is Open-Meteo's multi-model "daily" or "hourly" section, keys suffixed with the model ID.
+    A value's day is its date's position in the forecast (0 = today). Where the winner has no value
+    (its forecast doesn't reach that far) the blend fills in.
+    """
+    times = block.get("time", [])
+    dates = sorted({t[:10] for t in times})
+    day_of = [dates.index(t[:10]) for t in times]
+    combined = {"time": times}
+    for variable, measure in variables.items():
+        blend = block.get(f"{variable}_{BLEND}") or []
+        values = []
+        for i, day in enumerate(day_of):
+            model = winners_for_day(analysis, day).get(measure) or BLEND
+            own = block.get(f"{variable}_{model}") or []
+            value = own[i] if i < len(own) else None
+            values.append(value if value is not None else (blend[i] if i < len(blend) else None))
+        combined[variable] = values
+    return combined
+
+
+def fetch_forecast(lat: float, lon: float, analysis: Dict, forecast_type: str = "daily",
+                   duration: int = 7, whole_days: bool = False) -> Optional[Dict]:
+    """Fetch a forecast with each day's values from the models that won that many days ahead.
 
     Args:
         lat: Latitude
         lon: Longitude
-        model: Model ID
+        analysis: What analyze_model_accuracy returned
         forecast_type: "daily" or "hourly"
         duration: Number of days (for daily) or hours (for hourly)
+        whole_days: For hourly, count `duration` in days from today instead of hours from now
     """
-    url = "https://api.open-meteo.com/v1/forecast"
+    variables = DAILY_VARIABLES if forecast_type == "daily" else HOURLY_VARIABLES
+    in_days = forecast_type == "daily" or whole_days
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        forecast_type: ",".join(variables),
+        "forecast_days" if in_days else "forecast_hours": duration,
+        "timezone": "auto",
+        "models": ",".join(forecast_models(analysis)),
+    }
 
-    if forecast_type == "daily":
-        params = {
-            "latitude": lat,
-            "longitude": lon,
-            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max",
-            "forecast_days": duration,
-            "timezone": "auto",
-            "models": model
-        }
-    else:  # hourly
-        params = {
-            "latitude": lat,
-            "longitude": lon,
-            "hourly": "weather_code,temperature_2m,precipitation,relative_humidity_2m,wind_speed_10m",
-            "forecast_hours": duration,
-            "timezone": "auto",
-            "models": model
-        }
-
-    return get_json(url, params, what=f"{model} forecast")
+    data = get_json("https://api.open-meteo.com/v1/forecast", params, what="forecast")
+    if data is None or forecast_type not in data:
+        return None
+    return {**data, forecast_type: combine_forecast(data[forecast_type], variables, analysis)}
 
 
 def display_forecast(forecast_data: Dict, model_name: str, location_str: str,
@@ -587,149 +640,211 @@ MODELS = {
 # Every ID must be valid: one unknown ID makes Open-Meteo reject the whole batched request.
 
 
-def analyze_model_accuracy(lat: float, lon: float, days_back: int = 7,
-                           quiet: bool = False) -> Tuple[Dict, Dict]:
-    """Score every model against the observed weather for each of the past `days_back` days.
+def analyze_model_accuracy(lat: float, lon: float, days: int = 7, quiet: bool = False) -> Optional[Dict]:
+    """Compare every model's past forecasts with the ERA5 records for the latest `days` days ERA5 covers.
 
-    Costs two Open-Meteo requests in total, run in parallel: the observed weather, and
-    all models' forecasts for the whole range. Returns
-    ({model: {"temp_errors": [one MAE per day], ...}}, {model: display name}).
+    Each "days ahead" (0 = forecasts for the same day, up to MAX_DAYS_AHEAD) is judged on its own:
+    the best model 3 days ahead needn't be the best on the day.
+
+    Costs three Open-Meteo requests: ERA5's data status (remembered between calls), then, in
+    parallel, the records and all models' past forecasts for that period. Returns None if any of
+    them is unavailable, else
+        {"start", "end": the period compared (ISO dates, UTC days),
+         "by_days_ahead": [{"days_ahead": 0, "models": [...], "best": {...}}, ... one per days ahead]}
+    with "models" as [{"id", "name", "also": models with identical forecasts, "temp", "rain", "wind"}],
+    each measure being that model's average miss (see MISS_UNITS, None if it didn't take part), and
+    "best" as {measure: the winning model's ID, or None when there's no single winner}.
 
     quiet=True suppresses the terminal output (for use from the API).
     """
-    models = list(MODELS)
     out = Console(quiet=True) if quiet else console
-    start = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-    end = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    end = era5_last_day()
+    if end is None:
+        return None
+    start = end - timedelta(days=days - 1)
 
     out.print(f"\n[bold cyan]Analyzing weather models for location ({lat}, {lon})[/bold cyan]")
-    out.print(f"Checking accuracy over the past {days_back} days with {len(models)} models\n")
+    out.print(f"Comparing {len(MODELS)} models' forecasts, made up to {MAX_DAYS_AHEAD} days ahead, "
+              f"with the {REFEREE_NAME} records for {start} to {end}\n")
 
-    with out.status("[cyan]Fetching past forecasts and actual weather..."), ThreadPoolExecutor(2) as pool:
-        actual_job = pool.submit(fetch_actual_weather, lat, lon, start, end)
-        forecast_job = pool.submit(fetch_historical_forecast, lat, lon, start, end, models)
-        actual = (actual_job.result() or {}).get("hourly", {})
-        forecast = (forecast_job.result() or {}).get("hourly", {})
-
-    # Hour positions for each day, so every model gets one score per day
-    days: Dict[str, List[int]] = {}
-    for i, hour in enumerate(actual.get("time", [])):
-        days.setdefault(hour[:10], []).append(i)
-
-    results = {model: {key: [] for key in SCORED_VARIABLES.values()} for model in models}
-    for model in models:
-        for variable, key in SCORED_VARIABLES.items():
-            predicted, observed = forecast.get(f"{variable}_{model}"), actual.get(variable)
-            if not predicted or not observed or len(predicted) != len(observed):
-                continue
-            for hours in days.values():
-                mae = calculate_mae([predicted[i] for i in hours], [observed[i] for i in hours])
-                if mae is not None:
-                    results[model][key].append(mae)
-
-    return results, dict(MODELS)
-
-
-def get_error_color(rank: int, total: int) -> str:
-    """Get color for error based on ranking."""
-    if rank == 1:
-        return "green"
-    elif rank <= total * 0.3:  # Top 30%
-        return "yellow"
-    elif rank <= total * 0.6:  # Top 60%
-        return "orange1"
-    else:
-        return "red"
-
-
-def rank_models(results: Dict) -> List[Tuple[str, Dict]]:
-    """Average each model's errors and sort most accurate first.
-
-    Models with no data (e.g., regional models outside their coverage) are dropped.
-    """
-    ranked = []
-    for model, errors in results.items():
-        avg_temp = mean(errors["temp_errors"]) if errors["temp_errors"] else None
-        avg_precip = mean(errors["precip_errors"]) if errors["precip_errors"] else None
-        avg_wind = mean(errors["wind_errors"]) if errors["wind_errors"] else None
-
-        # Overall score (lower is better)
-        score_components = [s for s in [avg_temp, avg_precip, avg_wind] if s is not None]
-        if not score_components:
-            continue
-
-        ranked.append((model, {
-            "overall": mean(score_components),
-            "temp": avg_temp,
-            "precip": avg_precip,
-            "wind": avg_wind
-        }))
-
-    return sorted(ranked, key=lambda x: x[1]["overall"])
-
-
-def display_results(results: Dict, model_names: Dict) -> Optional[Tuple[str, float]]:
-    """Display model accuracy results and return the best model ID and error score."""
-    console.print()
-
-    sorted_models = rank_models(results)
-
-    if not sorted_models:
-        console.print("[yellow]No model data available for this location.[/yellow]")
+    with out.status("[cyan]Fetching past forecasts and weather records..."), ThreadPoolExecutor(2) as pool:
+        actual_job = pool.submit(fetch_actual_weather, lat, lon, start.isoformat(), end.isoformat())
+        forecast_job = pool.submit(fetch_past_forecasts, lat, lon, start.isoformat(), end.isoformat(), list(MODELS))
+        actual, forecast = actual_job.result(), forecast_job.result()
+    if not actual or not forecast:
         return None
 
-    console.print(f"[bold]Tested {len(sorted_models)} models with available data for this location.[/bold]\n")
+    observed = actual.get("hourly", {})
+    predicted = forecast.get("hourly", {})
+    times = observed.get("time", [])
+    by_days_ahead = []
+    for ahead in DAYS_AHEAD:
+        forecasts = merge_identical(model_forecasts(predicted, ahead, observed))
+        misses = score(forecasts, observed, times)
+        models = [{"id": model, "name": MODELS[model], "also": also, **misses[model]}
+                  for model, (_, also) in forecasts.items()]
+        by_days_ahead.append({"days_ahead": ahead, "models": models, "best": pick_winners(models)})
+    return {"start": start.isoformat(), "end": end.isoformat(), "by_days_ahead": by_days_ahead}
 
-    # Create results table
-    table = Table(title="Weather Model Accuracy Rankings", box=box.ROUNDED, show_header=True, header_style="bold magenta")
-    table.add_column("Rank", style="cyan", justify="center", width=6)
-    table.add_column("Model", style="white", width=25)
-    table.add_column("Overall Error", justify="right", width=14)
-    table.add_column("Temp MAE (°C)", justify="right", width=14)
-    table.add_column("Precip MAE (mm)", justify="right", width=16)
-    table.add_column("Wind MAE (km/h)", justify="right", width=16)
 
-    total_models = len(sorted_models)
-    for rank, (model, scores) in enumerate(sorted_models, 1):
-        display_name = model_names.get(model, model.upper())
-        color = get_error_color(rank, total_models)
+def has_results(analysis: Optional[Dict]) -> bool:
+    """Whether a comparison judged any model at all."""
+    return bool(analysis) and any(lead["models"] for lead in analysis["by_days_ahead"])
 
-        # Add medal for top 3
-        rank_display = str(rank)
-        if rank == 1:
-            rank_display = "🥇 1"
-        elif rank == 2:
-            rank_display = "🥈 2"
-        elif rank == 3:
-            rank_display = "🥉 3"
 
-        table.add_row(
-            rank_display,
-            display_name,
-            f"[{color}]{scores['overall']:.2f}[/{color}]" if scores['overall'] else "—",
-            f"[{color}]{scores['temp']:.2f}[/{color}]" if scores['temp'] else "—",
-            f"[{color}]{scores['precip']:.2f}[/{color}]" if scores['precip'] else "—",
-            f"[{color}]{scores['wind']:.2f}[/{color}]" if scores['wind'] else "—",
-        )
+def model_forecasts(predicted: Dict, days_ahead: int, observed: Dict) -> Dict[str, Dict[str, Optional[List]]]:
+    """Each model's hourly values per measure, as forecast `days_ahead` days earlier.
 
+    A model takes part in a measure only if it has a value for every hour the ERA5 records have,
+    so every model is judged on exactly the same hours; None marks a measure it sits out. Models
+    sitting out every measure (regional models outside their area) are left out.
+    """
+    forecasts = {}
+    for model in MODELS:
+        series = {}
+        for measure, variable in MEASURES.items():
+            actual = observed.get(variable) or []
+            values = predicted.get(f"{past_variable(variable, days_ahead)}_{model}")
+            complete = (bool(values) and len(values) == len(actual)
+                        and any(a is not None for a in actual)
+                        and all(v is not None for v, a in zip(values, actual) if a is not None))
+            series[measure] = values if complete else None
+        if any(series.values()):
+            forecasts[model] = series
+    return forecasts
+
+
+def merge_identical(forecasts: Dict[str, Dict]) -> Dict[str, tuple]:
+    """One entry per distinct forecast, as {model: (its values per measure, names of its copies)}.
+
+    Outside their home areas some models are copies of another (Météo-France's is ARPEGE there),
+    so they'd be listed and judged twice. The first in MODELS keeps the entry.
+    """
+    merged: Dict[str, tuple] = {}
+    first_with: Dict[tuple, str] = {}
+    for model, series in forecasts.items():
+        key = tuple(tuple(series[measure]) if series[measure] else None for measure in MEASURES)
+        if key in first_with:
+            merged[first_with[key]][1].append(MODELS[model])
+        else:
+            first_with[key] = model
+            merged[model] = (series, [])
+    return merged
+
+
+def score(forecasts: Dict[str, tuple], observed: Dict, times: List[str]) -> Dict[str, Dict[str, Optional[float]]]:
+    """Each model's average miss per measure, over every hour the ERA5 records have.
+
+    Rain is compared as daily totals, over the days ERA5 has every hour of.
+    """
+    day_hours: Dict[str, List[int]] = {}
+    for i, hour in enumerate(times):
+        day_hours.setdefault(hour[:10], []).append(i)
+
+    misses = {model: {measure: None for measure in MEASURES} for model in forecasts}
+    for measure, variable in MEASURES.items():
+        actual = observed.get(variable) or []
+        if len(actual) != len(times):
+            continue
+        recorded = [i for i in range(len(times)) if actual[i] is not None]
+
+        if measure == "rain":
+            full_days = [hours for hours in day_hours.values() if all(actual[i] is not None for i in hours)]
+
+            def compared(values):
+                return ([sum(values[i] for i in hours) for hours in full_days],
+                        [sum(actual[i] for i in hours) for hours in full_days])
+        else:
+            def compared(values):
+                return [values[i] for i in recorded], [actual[i] for i in recorded]
+
+        for model, (series, _) in forecasts.items():
+            if series[measure]:
+                misses[model][measure] = calculate_mae(*compared(series[measure]))
+    return misses
+
+
+def pick_winners(models: List[Dict]) -> Dict[str, Optional[str]]:
+    """The model with the smallest average miss, for each measure on its own.
+
+    None when nobody forecast that measure, or when several share the smallest miss (a tie):
+    the forecast then uses the blend rather than letting list order decide.
+    """
+    best = {}
+    for measure in MEASURES:
+        scored = [(model[measure], model["id"]) for model in models if model[measure] is not None]
+        lowest = min((miss for miss, _ in scored), default=None)
+        winners = [model_id for miss, model_id in scored if miss == lowest]
+        best[measure] = winners[0] if len(winners) == 1 else None
+    return best
+
+
+def winner_name(lead: Dict, measure: str) -> str:
+    """A measure's winner at one days-ahead, by name, or why the blend is used instead."""
+    model_id = lead["best"].get(measure)
+    if model_id:
+        return next((m["name"] for m in lead["models"] if m["id"] == model_id), model_id)
+    if any(m.get(measure) is not None for m in lead["models"]):
+        return "tie, so the blend"
+    return "no data, so the blend"
+
+
+def days_ahead_label(days_ahead: int) -> str:
+    return "Same day" if days_ahead == 0 else f"{days_ahead} day{'s' if days_ahead > 1 else ''} ahead"
+
+
+def display_scores(lead: Dict) -> None:
+    """Every model's average miss at one days-ahead, the smallest in each column highlighted."""
+    models = lead["models"]
+    table = Table(title=f"{days_ahead_label(lead['days_ahead'])}: average miss (lower is better)",
+                  box=box.ROUNDED, show_header=True, header_style="bold magenta")
+    table.add_column("Model", style="white")
+    for measure in MEASURES:
+        table.add_column(f"{MEASURE_NAMES[measure].capitalize()} ({MISS_UNITS[measure]})", justify="right")
+
+    lowest = {measure: min((m[measure] for m in models if m[measure] is not None), default=None)
+              for measure in MEASURES}
+    for m in models:
+        name = m["name"] + (f" [dim](same as {', '.join(m['also'])} here)[/dim]" if m["also"] else "")
+        cells = []
+        for measure in MEASURES:
+            miss = m[measure]
+            if miss is None:
+                cells.append("—")
+            elif miss == lowest[measure]:
+                cells.append(f"[bold green]{miss:.2f}[/bold green]")
+            else:
+                cells.append(f"{miss:.2f}")
+        table.add_row(name, *cells)
     console.print(table)
 
-    # Display best model in a panel
-    if sorted_models:
-        best_model = sorted_models[0][0]
-        best_error = sorted_models[0][1]['overall']
-        best_display_name = model_names.get(best_model, best_model.upper())
-        best_panel = Panel(
-            f"[bold green]{best_display_name}[/bold green]\n"
-            f"Overall Error: [green]{best_error:.2f}[/green]",
-            title="🏆 Best Model for Your Location",
-            border_style="green",
-            box=box.DOUBLE
-        )
-        console.print("\n", best_panel)
-        return (best_model, best_error)
 
-    return None
+def display_results(analysis: Dict, all_scores: bool = False) -> None:
+    """Show the winner per measure for each days-ahead; with all_scores, every model's misses too."""
+    console.print()
+    if not has_results(analysis):
+        console.print("[yellow]No model data available for this location.[/yellow]")
+        return
+
+    console.print(f"[bold]Compared past forecasts with the {REFEREE_NAME} records for "
+                  f"{analysis['start']} to {analysis['end']}.[/bold]\n")
+    if all_scores:
+        for lead in analysis["by_days_ahead"]:
+            if lead["models"]:
+                display_scores(lead)
+
+    table = Table(title="🏆 Best model for each measure, by how far ahead the forecast was made",
+                  box=box.DOUBLE, border_style="green", header_style="bold green")
+    table.add_column("Forecast made")
+    table.add_column("Models judged", justify="right")
+    for measure in MEASURES:
+        table.add_column(MEASURE_NAMES[measure].capitalize())
+    for lead in analysis["by_days_ahead"]:
+        table.add_row(days_ahead_label(lead["days_ahead"]), str(len(lead["models"])),
+                      *(winner_name(lead, measure) for measure in MEASURES))
+    console.print(table)
+    if not all_scores:
+        console.print("[dim]Add --all-scores to see every model's misses.[/dim]")
 
 
 @app.command()
@@ -741,18 +856,20 @@ def main(
     forecast_type: Optional[str] = typer.Option(None, "--forecast-type", "-ft", help="Forecast type: daily or hourly"),
     forecast_days: Optional[int] = typer.Option(None, "--forecast-days", "-fd", help="Days for daily forecast (3, 7, 14)", min=3, max=14),
     forecast_hours: Optional[int] = typer.Option(None, "--forecast-hours", "-fh", help="Hours for hourly forecast (24, 48, 72, 120)", min=24, max=120),
+    all_scores: bool = typer.Option(False, "--all-scores", help="Show every model's misses for each days-ahead"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Force re-analysis, ignore cache"),
     show_cache_flag: bool = typer.Option(False, "--show-cache", help="Display cached results and exit"),
     clear_cache_flag: bool = typer.Option(False, "--clear-cache", help="Clear cache and exit"),
 ):
     """
-    Find the most accurate weather forecast model for your location.
+    Find the most accurate weather forecast models for your location.
 
-    Analyzes historical forecast accuracy from 15 different weather models
-    and ranks them based on temperature, precipitation, and wind speed predictions.
-    Then shows a forecast using the most accurate model.
+    Compares what each weather model forecast, the same day and up to 7 days ahead, for the
+    latest days the ERA5 weather records cover. Finds the best model for temperature, for rain
+    and for wind, each on its own, for each of those days ahead. Then shows a forecast where
+    each day's values come from the models that were best that many days ahead.
 
-    Supports caching to remember the best model for each location.
+    Saves each comparison, and reuses it until ERA5 publishes newer records.
     """
     # Show warnings (e.g. rate limiting) in the terminal UI
     logging.basicConfig(level=logging.WARNING, format="%(message)s",
@@ -769,7 +886,8 @@ def main(
     # Display header
     header = Panel(
         "[bold cyan]Weather Model Accuracy Finder[/bold cyan]\n\n"
-        "Compares 15 weather forecast models to find the most accurate one for your location",
+        f"Finds which of {len(MODELS)} weather models forecasts temperature, rain and wind best where you are,\n"
+        f"judged against the {REFEREE_NAME} weather records",
         box=box.DOUBLE,
         border_style="cyan"
     )
@@ -894,67 +1012,51 @@ def main(
     # Determine forecast duration
     forecast_duration = forecast_days if forecast_type == "daily" else forecast_hours
 
-    # Check cache first (unless --no-cache is specified)
-    best_model_id = None
-    best_model_name = None
-    from_cache = False
+    try:
+        # Reuse the saved comparison when it covers the latest ERA5 days (unless --no-cache)
+        analysis = None
+        end = era5_last_day()
+        if end is None:
+            console.print(f"\n[yellow]Couldn't find out how recent the {REFEREE_NAME} records are. "
+                          "Please try again later.[/yellow]")
+            raise typer.Exit(code=1)
+        if not no_cache:
+            analysis = get_cached_result(latitude, longitude, load_cache(), end - timedelta(days=days - 1), end)
+            if analysis:
+                console.print(f"\n[green]✓ Using the saved comparison for {analysis['start']} to {analysis['end']}[/green]")
+                console.print("[dim]  Use --no-cache to compare again[/dim]")
 
-    if not no_cache:
-        cache = load_cache()
-        cached_result = get_cached_model(latitude, longitude, cache)
-
-        if cached_result:
-            best_model_id = cached_result["best_model_id"]
-            best_model_name = cached_result["best_model_name"]
-            cache_age = (datetime.now() - datetime.fromisoformat(cached_result["timestamp"])).days
-            from_cache = True
-
-            console.print()
-            console.print(f"[green]✓ Using cached best model: {best_model_name}[/green]")
-            console.print(f"[dim]  Analyzed {cache_age} day{'s' if cache_age != 1 else ''} ago[/dim]")
-            console.print(f"[dim]  Use --no-cache to force re-analysis[/dim]\n")
-
-    # Analyze model accuracy if not cached
-    if not from_cache:
-        try:
-            results, model_names = analyze_model_accuracy(latitude, longitude, days_back=days)
-
-            # Display results and get best model
-            if results:
-                result = display_results(results, model_names)
-
-                if result:
-                    best_model_id, best_error = result
-                    best_model_name = model_names.get(best_model_id, best_model_id)
-
-                    # Cache the result
-                    cache_model_result(latitude, longitude, best_model_id, best_model_name,
-                                      best_error, location_str)
-                    console.print("[dim]✓ Result cached for future use[/dim]")
-            else:
+        if analysis is None:
+            analysis = analyze_model_accuracy(latitude, longitude, days=days)
+            if not has_results(analysis):
                 console.print("\n[yellow]No data available to analyze. Please try again later.[/yellow]")
                 return
-        except KeyboardInterrupt:
-            console.print("\n\n[yellow]Analysis interrupted by user.[/yellow]")
-            raise typer.Exit()
-        except Exception as e:
-            console.print(f"\n[red]An error occurred during analysis: {e}[/red]")
-            raise typer.Exit(code=1)
+            cache_result(latitude, longitude, analysis, location_str)
 
-    # Fetch and display forecast with best model
-    if best_model_id:
-        try:
-            console.print(f"\n[cyan]Fetching {forecast_type} forecast with best model...[/cyan]")
-            forecast_data = fetch_forecast(latitude, longitude, best_model_id,
-                                          forecast_type=forecast_type, duration=forecast_duration)
+        display_results(analysis, all_scores=all_scores)
+    except KeyboardInterrupt:
+        console.print("\n\n[yellow]Analysis interrupted by user.[/yellow]")
+        raise typer.Exit()
+    except typer.Exit:
+        raise
+    except Exception as e:
+        console.print(f"\n[red]An error occurred during analysis: {e}[/red]")
+        raise typer.Exit(code=1)
 
-            if forecast_data:
-                display_forecast(forecast_data, best_model_name, location_str,
-                               forecast_type=forecast_type, duration=forecast_duration)
-            else:
-                console.print("[yellow]Could not fetch forecast data.[/yellow]")
-        except Exception as e:
-            console.print(f"[red]Error fetching forecast: {e}[/red]")
+    # Forecast with each day's values from the models that won that many days ahead
+    try:
+        console.print(f"\n[cyan]Fetching {forecast_type} forecast from the best models...[/cyan]")
+        forecast_data = fetch_forecast(latitude, longitude, analysis,
+                                       forecast_type=forecast_type, duration=forecast_duration)
+
+        if forecast_data:
+            display_forecast(forecast_data, "each day from the models most accurate that many days ahead (table above)",
+                             location_str,
+                             forecast_type=forecast_type, duration=forecast_duration)
+        else:
+            console.print("[yellow]Could not fetch forecast data.[/yellow]")
+    except Exception as e:
+        console.print(f"[red]Error fetching forecast: {e}[/red]")
 
 
 if __name__ == "__main__":

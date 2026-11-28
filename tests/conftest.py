@@ -2,6 +2,16 @@
 
 import pytest
 
+import weather_model_accuracy
+
+
+@pytest.fixture(autouse=True)
+def forget_era5_status():
+    """Each test starts without a remembered ERA5 data status."""
+    weather_model_accuracy._era5_status.clear()
+    yield
+    weather_model_accuracy._era5_status.clear()
+
 
 @pytest.fixture
 def sample_weather_data():
