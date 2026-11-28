@@ -1,4 +1,6 @@
-"""Tests for the HTTP API. Only Open-Meteo is mocked; the analysis and ranking run for real."""
+"""Tests for the HTTP API. Only Open-Meteo is mocked; the comparison runs for real."""
+
+from datetime import timedelta
 
 import pytest
 import responses
@@ -6,10 +8,11 @@ from fastapi.testclient import TestClient
 
 import weather_api
 from tests import fakes
-from tests.fakes import ARCHIVE_URL
+from weather_model_accuracy import MAX_DAYS_AHEAD
 
-# How far each model's forecast is off; every other model is off by 3
-OFFSETS = {"gfs_seamless": 0.1, "icon_seamless": 1.0}
+# GFS forecasts temperature best, ICON wind, ECMWF rain; every other model is further off
+OFFSETS = {"gfs_seamless": {"temp": 0.25}, "icon_seamless": {"wind": 0.5}, "ecmwf_ifs025": {"rain": 0.125}}
+PARAMS = {"lat": 40.64, "lon": 22.94, "days": 1}
 
 client = TestClient(weather_api.app)
 
@@ -19,37 +22,68 @@ def empty_cache():
     weather_api.clear_cache()
 
 
+def mock_open_meteo(mock, status=None):
+    mock.add_callback(responses.GET, fakes.STATUS_URL, callback=status or fakes.era5_status())
+    mock.add_callback(responses.GET, fakes.ARCHIVE_URL, callback=fakes.archive)
+    mock.add_callback(responses.GET, fakes.PAST_URL, callback=fakes.past_forecasts(OFFSETS))
+
+
 @pytest.fixture
 def open_meteo():
     with responses.RequestsMock() as mock:
-        mock.add_callback(responses.GET, fakes.ARCHIVE_URL, callback=fakes.archive)
-        mock.add_callback(responses.GET, fakes.HISTORICAL_URL, callback=fakes.historical(OFFSETS))
+        mock_open_meteo(mock)
         yield mock
 
 
-def test_ranks_models_most_accurate_first(open_meteo):
-    res = client.get("/best-model", params={"lat": 40.64, "lon": 22.94, "days": 1})
+def test_names_the_best_model_for_each_measure_and_days_ahead(open_meteo):
+    res = client.get("/best-model", params=PARAMS)
 
     assert res.status_code == 200
     body = res.json()
-    assert body["best"]["id"] == "gfs_seamless"
-    assert body["best"]["name"] == "NOAA GFS"
-    assert [m["id"] for m in body["ranking"][:2]] == ["gfs_seamless", "icon_seamless"]
-    assert body["best"] == body["ranking"][0]
-    assert body["best"]["overall"] == pytest.approx(0.1)
-    assert set(body["best"]) == {"id", "name", "overall", "temp", "precip", "wind"}
+    assert [lead["days_ahead"] for lead in body["by_days_ahead"]] == list(range(MAX_DAYS_AHEAD + 1))
+    for lead in body["by_days_ahead"]:  # the fake models are equally good however far ahead
+        assert lead["best"] == {"temp": "gfs_seamless", "rain": "ecmwf_ifs025", "wind": "icon_seamless"}
+    gfs = next(m for m in body["by_days_ahead"][0]["models"] if m["id"] == "gfs_seamless")
+    assert gfs["name"] == "NOAA GFS"
+    assert gfs["temp"] == pytest.approx(0.25)
+    assert set(gfs) == {"id", "name", "also", "temp", "rain", "wind"}
     assert body["cached"] is False
 
 
+def test_says_what_it_compared_with(open_meteo):
+    body = client.get("/best-model", params={**PARAMS, "days": 3}).json()
+
+    assert body["referee"] == "ERA5"
+    assert (body["start"], body["end"]) == (str(fakes.LAST_DAY - timedelta(days=2)), str(fakes.LAST_DAY))
+    assert set(body["units"]) == {"temp", "rain", "wind"}
+
+
 def test_nearby_repeat_request_is_served_from_cache(open_meteo):
-    client.get("/best-model", params={"lat": 40.64, "lon": 22.94, "days": 1})
+    client.get("/best-model", params=PARAMS)
     calls_after_first = len(open_meteo.calls)
 
-    res = client.get("/best-model", params={"lat": 40.6412, "lon": 22.9431, "days": 1})  # same ~1 km cell
+    res = client.get("/best-model", params={**PARAMS, "lat": 40.6412, "lon": 22.9431})  # same ~1 km cell
 
     assert res.status_code == 200
     assert res.json()["cached"] is True
     assert len(open_meteo.calls) == calls_after_first
+
+
+def test_a_new_era5_day_means_a_new_comparison():
+    days_published = [fakes.ERA5_FIRST_MISSING]
+
+    def status(request):  # an update is always due, so every request checks; the test publishes a day
+        return fakes.era5_status(days_published[-1], next_update_in=-timedelta(seconds=1))(request)
+
+    with responses.RequestsMock() as mock:
+        mock_open_meteo(mock, status=status)
+        first = client.get("/best-model", params=PARAMS).json()
+        days_published.append(fakes.ERA5_FIRST_MISSING + timedelta(days=1))
+        second = client.get("/best-model", params=PARAMS).json()
+
+    assert second["cached"] is False
+    assert second["end"] == str(fakes.LAST_DAY + timedelta(days=1)) != first["end"]
+    assert len(weather_api._cache) == 1  # the outdated comparison was dropped
 
 
 @pytest.mark.parametrize("params", [{"lat": 91, "lon": 0}, {"lat": 0, "lon": -181}, {"lat": "abc", "lon": 0}, {"lat": 0}])
@@ -60,18 +94,29 @@ def test_rejects_invalid_coordinates(params):
 
 
 def test_upstream_outage_returns_503_and_is_not_cached():
+    def archive_calls(mock):
+        return sum(c.request.url.startswith(fakes.ARCHIVE_URL) for c in mock.calls)
+
     with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
-        mock.get(ARCHIVE_URL, status=500)
-        first = client.get("/best-model", params={"lat": 40.64, "lon": 22.94, "days": 1})
-        calls_after_first = len(mock.calls)
-        client.get("/best-model", params={"lat": 40.64, "lon": 22.94, "days": 1})
-        assert len(mock.calls) > calls_after_first  # retried, not served a cached failure
+        mock.add_callback(responses.GET, fakes.STATUS_URL, callback=fakes.era5_status())
+        mock.get(fakes.ARCHIVE_URL, status=500)
+        mock.add_callback(responses.GET, fakes.PAST_URL, callback=fakes.past_forecasts(OFFSETS))
+        first = client.get("/best-model", params=PARAMS)
+        calls_after_first = archive_calls(mock)
+        client.get("/best-model", params=PARAMS)
+        assert archive_calls(mock) > calls_after_first  # tried again, not served a cached failure
 
     assert first.status_code == 503
     assert "try again" in first.json()["detail"].lower()
 
 
+def test_unknown_era5_status_returns_503():
+    with responses.RequestsMock() as mock:
+        mock.get(fakes.STATUS_URL, status=500)
+        res = client.get("/best-model", params=PARAMS)
+    assert res.status_code == 503
+
+
 def test_other_sites_can_call_it(open_meteo):
-    res = client.get("/best-model", params={"lat": 40.64, "lon": 22.94, "days": 1},
-                     headers={"Origin": "https://weather.example.com"})
+    res = client.get("/best-model", params=PARAMS, headers={"Origin": "https://weather.example.com"})
     assert res.headers["access-control-allow-origin"] == "*"

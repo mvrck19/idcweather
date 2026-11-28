@@ -159,7 +159,17 @@
   #compare th:first-child, #compare td:first-child { padding-left: 0; text-align: left; }
   #compare th { font-weight: 400; }
   #compare thead th { font-weight: 600; }
-  #compare tbody tr:first-child { color: var(--ink); font-weight: 600; }
+  #compare .win { color: var(--ink); font-weight: 600; }
+  #compare tbody small { display: block; font-size: .8125rem; }
+  #picks-table { max-width: none; }
+  #picks-table th, #picks-table td { text-align: left; vertical-align: top; }
+  #picks-table td { color: var(--ink); }
+  #compare label { display: block; margin-top: 1.25rem; }
+  #compare select {
+    margin-top: .35rem; padding: .35rem .6rem;
+    font: inherit; color: var(--ink); background: var(--field);
+    border: 2px solid var(--line); border-radius: 6px;
+  }
   .credit { margin: 1rem 0 0; }
   .credit a { color: inherit; }
 
@@ -201,12 +211,19 @@
     <ol id="days"></ol>
     <p id="source" aria-live="polite"></p>
     <details id="compare" hidden>
-      <summary>Compare all <span id="model-count"></span> models</summary>
+      <summary>Which model for each day</summary>
+      <table id="picks-table">
+        <thead><tr><th scope="col">Day</th><th scope="col">Temperature</th><th scope="col">Rain</th><th scope="col">Wind</th></tr></thead>
+        <tbody id="picks"></tbody>
+      </table>
+      <p>Models are judged by how far their forecasts were off, on average, compared with the <span id="compare-referee"></span> weather records for <span id="compare-period"></span>: temperature and wind per hour, rain per day. A tie means the blended forecast is used.</p>
+      <label for="ahead">Every model's misses, for forecasts made</label>
+      <select id="ahead"></select>
       <table>
-        <thead><tr><th scope="col">Model</th><th scope="col">Temp</th><th scope="col">Rain</th><th scope="col">Wind</th></tr></thead>
+        <thead><tr><th scope="col">Model</th><th scope="col">Temperature</th><th scope="col">Rain</th><th scope="col">Wind</th></tr></thead>
         <tbody id="ranking"></tbody>
       </table>
-      <p>How far each model's hourly forecasts were off, on average, over the past week. Lower is better.</p>
+      <p>Lower is better. The best in each column is in bold.</p>
     </details>
     <p class="credit">Weather data by <a href="https://open-meteo.com/">Open-Meteo</a>.</p>
   </section>
