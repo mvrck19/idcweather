@@ -180,8 +180,22 @@ The answer names the period compared and the referee, then for each days ahead (
 
 `null` in `best` means no single winner (a tie), so that measure comes from the blend. A comparison is kept until ERA5 publishes another day.
 
+`GET /hourly-forecast?lat=51.51&lon=-0.13&forecast_days=7` gives the coming days hour by hour, built from those winners: each day's temperature, rain (with the weather code) and wind come from the models judged best that many days ahead, humidity and day/night from the blend. It also returns the place's time zone, which models supplied each day (`by_day`) and the period they were judged on. The running site ([running_hours_web](https://github.com/mvrck19/running_hours_web)) uses it.
+
 Or as a container: `docker build -t idcweather-api . && docker run -p 8000:8000 idcweather-api`.
 CI builds, smoke-tests and publishes the image to `ghcr.io/mvrck19/idcweather-api` on every push to `master`.
+
+## Server
+
+https://weather.panoulis.dev (the page and the API), https://run.panoulis.dev (the running site, [running_hours_web](https://github.com/mvrck19/running_hours_web)) and https://panoulis.dev (the home page, [coming-soon](https://github.com/mvrck19/coming-soon)) run on the same AWS Lightsail server as the jobs board (instance `debian`, eu-central-1), behind Caddy. Deploy all of them from this folder, after `aws login`:
+
+    powershell -ExecutionPolicy Bypass -File deploy\lightsail\deploy.ps1
+
+It checks that every address points to the server, uploads the API and the three sites, and checks each address. On the server ([deploy/lightsail/setup.sh](deploy/lightsail/setup.sh)):
+
+- **API:** `weather-api.service`, as the user `weather`, on 127.0.0.1:8090; each release in `/opt/weather/releases/` with its own Python venv, `/opt/weather/current` pointing to the live one (the previous one is kept). Logs: `sudo journalctl -u weather-api -f`.
+- **Sites:** `/srv/sites/{weather,run,home}`.
+- **Caddy:** starts from `/etc/caddy/main.caddy`, which imports the jobs board's `/etc/caddy/Caddyfile` (rewritten by its `jobs-login`) and `/etc/caddy/sites/panoulis.caddy` (these sites).
 
 ## Website
 

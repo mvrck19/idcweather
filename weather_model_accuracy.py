@@ -332,6 +332,7 @@ HOURLY_VARIABLES = {
     "precipitation": "rain",
     "relative_humidity_2m": None,
     "wind_speed_10m": "wind",
+    "is_day": None,
 }
 
 
@@ -374,7 +375,7 @@ def combine_forecast(block: Dict, variables: Dict[str, Optional[str]], analysis:
 
 
 def fetch_forecast(lat: float, lon: float, analysis: Dict, forecast_type: str = "daily",
-                   duration: int = 7) -> Optional[Dict]:
+                   duration: int = 7, whole_days: bool = False) -> Optional[Dict]:
     """Fetch a forecast with each day's values from the models that won that many days ahead.
 
     Args:
@@ -383,13 +384,15 @@ def fetch_forecast(lat: float, lon: float, analysis: Dict, forecast_type: str = 
         analysis: What analyze_model_accuracy returned
         forecast_type: "daily" or "hourly"
         duration: Number of days (for daily) or hours (for hourly)
+        whole_days: For hourly, count `duration` in days from today instead of hours from now
     """
     variables = DAILY_VARIABLES if forecast_type == "daily" else HOURLY_VARIABLES
+    in_days = forecast_type == "daily" or whole_days
     params = {
         "latitude": lat,
         "longitude": lon,
         forecast_type: ",".join(variables),
-        "forecast_days" if forecast_type == "daily" else "forecast_hours": duration,
+        "forecast_days" if in_days else "forecast_hours": duration,
         "timezone": "auto",
         "models": ",".join(forecast_models(analysis)),
     }

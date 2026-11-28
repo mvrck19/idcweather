@@ -117,6 +117,41 @@ def test_unknown_era5_status_returns_503():
     assert res.status_code == 503
 
 
+def test_hourly_forecast_takes_each_measure_from_its_winner(open_meteo):
+    values = {"gfs_seamless": 1.0, "icon_seamless": 2.0, "ecmwf_ifs025": 3.0, "best_match": 9.0}
+    open_meteo.add_callback(responses.GET, fakes.FORECAST_URL, callback=fakes.forecast(values))
+
+    res = client.get("/hourly-forecast", params={"lat": 40.64, "lon": 22.94, "forecast_days": 2})
+
+    assert res.status_code == 200
+    body = res.json()
+    hourly = body["hourly"]
+    assert len(hourly["time"]) == 2 * fakes.HOURS_PER_DAY
+    assert set(hourly["temperature_2m"]) == {1.0}  # GFS won temperature
+    assert set(hourly["precipitation"]) == {3.0}  # ECMWF won rain
+    assert set(hourly["weather_code"]) == {3.0}  # the weather code follows the rain
+    assert set(hourly["wind_speed_10m"]) == {2.0}  # ICON won wind
+    assert set(hourly["relative_humidity_2m"]) == {9.0}  # not judged, so the blend
+    assert body["hourly_units"]["temperature_2m"] == "unit of temperature_2m"
+    assert (body["timezone"], body["utc_offset_seconds"]) == ("Europe/Athens", 7200)
+    assert [day["temp"] for day in body["by_day"]] == ["NOAA GFS", "NOAA GFS"]
+    assert [day["days_ahead"] for day in body["by_day"]] == [0, 1]
+    assert body["compared"]["referee"] == "ERA5"
+
+
+def test_hourly_forecast_goes_only_as_far_as_models_can_be_judged():
+    with responses.RequestsMock():  # fails the test if any upstream call is made
+        res = client.get("/hourly-forecast", params={**PARAMS, "forecast_days": MAX_DAYS_AHEAD + 2})
+    assert res.status_code == 422
+
+
+def test_hourly_forecast_outage_returns_503(open_meteo):
+    open_meteo.get(fakes.FORECAST_URL, status=500)
+    res = client.get("/hourly-forecast", params={"lat": 40.64, "lon": 22.94})
+    assert res.status_code == 503
+    assert "try again" in res.json()["detail"].lower()
+
+
 def test_other_sites_can_call_it(open_meteo):
     res = client.get("/best-model", params=PARAMS, headers={"Origin": "https://weather.example.com"})
     assert res.headers["access-control-allow-origin"] == "*"

@@ -53,6 +53,24 @@ def archive(request):
 
 
 MEASURE_OF = {variable: measure for measure, variable in MEASURES.items()}
+FORECAST_START = date(2026, 11, 29)
+
+
+def forecast(values):
+    """Callback for the forecast API, hourly: each requested model's values are all values[model]
+    (its position in the request if not listed), for `forecast_days` days from FORECAST_START."""
+    def callback(request):
+        q = _query(request)
+        times = [f"{FORECAST_START + timedelta(days=d)}T{h:02d}:00"
+                 for d in range(int(q["forecast_days"])) for h in range(HOURS_PER_DAY)]
+        hourly, units = {"time": times}, {}
+        for position, model in enumerate(q["models"].split(",")):
+            for variable in q["hourly"].split(","):
+                hourly[f"{variable}_{model}"] = [values.get(model, position)] * len(times)
+                units[f"{variable}_{model}"] = f"unit of {variable}"
+        return 200, {}, json.dumps({"timezone": "Europe/Athens", "utc_offset_seconds": 7200,
+                                    "hourly_units": units, "hourly": hourly})
+    return callback
 
 
 def past_forecasts(offsets, default=3.0):

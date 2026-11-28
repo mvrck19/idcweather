@@ -23,8 +23,8 @@ document.head.append(Object.assign(document.createElement('script'), {
   },
 }));
 
-// The model-ranking API (weather_api.py). ponytail: placeholder until it's deployed (step 5)
-const API_URL = isLocal ? 'http://127.0.0.1:8000' : 'https://weather-api.example.com';
+// The model-comparison API (weather_api.py): its own uvicorn locally, the same address when hosted
+const API_URL = isLocal ? 'http://127.0.0.1:8000' : '';
 
 // WMO weather codes, same mapping as the CLI
 const CODES = {
