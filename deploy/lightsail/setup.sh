@@ -124,18 +124,26 @@ fi
 install -o root -g caddy -m 640 /etc/caddy/main.caddy.new /etc/caddy/main.caddy
 rm -f /etc/caddy/main.caddy.new /etc/caddy/sites/panoulis.caddy.old
 
+# Caddy only assumes its own config format for files named Caddyfile, so main.caddy needs --adapter
 dropin=/etc/systemd/system/caddy.service.d/sites.conf
-if [ ! -e "$dropin" ]; then
-  install -d -m 755 "$(dirname "$dropin")"
-  cat > "$dropin" <<EOF
-[Service]
+want="[Service]
 ExecStart=
-ExecStart=$CADDY run --environ --config /etc/caddy/main.caddy
+ExecStart=$CADDY run --environ --config /etc/caddy/main.caddy --adapter caddyfile
 ExecReload=
-ExecReload=$CADDY reload --config /etc/caddy/main.caddy --force
-EOF
+ExecReload=$CADDY reload --config /etc/caddy/main.caddy --adapter caddyfile --force"
+if [ "$(cat "$dropin" 2>/dev/null)" != "$want" ]; then
+  install -d -m 755 "$(dirname "$dropin")"
+  printf '%s\n' "$want" > "$dropin"
   systemctl daemon-reload
-  systemctl restart caddy  # a new start command needs a restart, not a reload
+  # A new start command needs a restart. If Caddy won't start this way, go back to the jobs board's
+  # own Caddyfile at once, so it isn't left offline.
+  if ! systemctl restart caddy; then
+    echo "Caddy didn't start with main.caddy; going back to /etc/caddy/Caddyfile" >&2
+    rm -f "$dropin"
+    systemctl daemon-reload
+    systemctl restart caddy || true
+    exit 1
+  fi
 else
   systemctl reload caddy
 fi

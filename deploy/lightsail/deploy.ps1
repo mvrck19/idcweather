@@ -13,14 +13,16 @@ elsewhere): the script checks and stops otherwise, because Caddy can only get an
 an address that reaches it. The jobs board's own setup is left alone (see setup.sh).
 
 Options: -Instance and -Region name the Lightsail instance; -Domain the main address; -RunningSite and
--Homepage the other projects' folders.
+-Homepage the other projects' folders; -Anyway deploys even if some addresses don't point to the server
+yet (Caddy gets their certificates by itself once they do; their checks are skipped).
 #>
 param(
     [string]$Instance = 'debian',
     [string]$Region = 'eu-central-1',
     [string]$Domain = 'panoulis.dev',
     [string]$RunningSite = '..\running_hours_web',
-    [string]$Homepage = '..\coming-soon'
+    [string]$Homepage = '..\coming-soon',
+    [switch]$Anyway
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -67,16 +69,22 @@ try {
     Write-Host "running, static IP $ip"
 
     Step 'Addresses (A records at Porkbun)'
+    # Asks the domain's own nameservers: public resolvers keep old answers for a while, but the
+    # certificate authority goes by what these say
+    $ns = @(Resolve-DnsName $Domain -Type NS -Server 1.1.1.1 -DnsOnly -ErrorAction Stop | Where-Object { $_.Type -eq 'NS' }).NameHost |
+        Select-Object -First 1
+    if (-not $ns) { throw "Couldn't find $Domain's nameservers." }
+    Write-Host "asking $ns"
     $wrong = @()
     foreach ($h in $hosts) {
-        $a = @(Resolve-DnsName $h -Type A -Server 1.1.1.1 -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' }).IPAddress
-        $aaaa = @(Resolve-DnsName $h -Type AAAA -Server 1.1.1.1 -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'AAAA' }).IPAddress
+        $a = @(Resolve-DnsName $h -Type A -Server $ns -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' }).IPAddress
+        $aaaa = @(Resolve-DnsName $h -Type AAAA -Server $ns -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'AAAA' }).IPAddress
         if ("$a" -eq $ip -and -not $aaaa) { Write-Host "$h -> $ip"; continue }
         $wrong += $h
         $now = (@($a) + @($aaaa) | Where-Object { $_ }) -join ', '
         Write-Warning "$h points to '$(if ($now) { $now } else { 'nothing' })'; it needs one A record, $ip, and no AAAA record."
     }
-    if ($wrong) { throw 'Fix those records at Porkbun, wait a few minutes, and run this again.' }
+    if ($wrong -and -not $Anyway) { throw 'Fix those records at Porkbun, wait a few minutes, and run this again (or add -Anyway).' }
 
     Step 'SSH access (temporary key from Lightsail)'
     $ad = (Aws @('lightsail', 'get-instance-access-details', '--instance-name', $Instance, '--protocol', 'ssh')).accessDetails
@@ -161,9 +169,12 @@ run.$Domain {
     }
     $failed = @()
     foreach ($url in $checks.Keys) {
+        if ($wrong -contains ([uri]$url).Host) { Write-Host "skipped $url (its address doesn't point here yet)"; continue }
         $code = ''
+        # Straight to the server, so this PC's DNS cache can't answer with an old address
+        $resolve = "$(([uri]$url).Host):443:$ip"
         for ($n = 0; $n -lt 24; $n++) {  # Caddy may still be getting the certificates
-            $code = & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 $url
+            $code = & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 --resolve $resolve $url
             if ($code -eq $checks[$url]) { break }
             Start-Sleep 5
         }
