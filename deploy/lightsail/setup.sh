@@ -104,6 +104,44 @@ for site in sites/*/; do
   echo "/srv/sites/$name"
 done
 
+echo "== DDCBright's latest release"
+# The DDCBright page shows the latest release's version and download links. This server fetches them
+# from GitHub, so visitors' browsers never contact GitHub; Caddy serves the copy as
+# bright.panoulis.dev/release.json. It lives outside /srv/sites, which each deploy replaces.
+install -d -m 755 /var/lib/bright-release
+cat > /etc/systemd/system/bright-release.service <<'EOF'
+[Unit]
+Description=Fetch DDCBright's latest release details from GitHub for bright.panoulis.dev
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS --max-time 30 -o /var/lib/bright-release/release.json.new https://api.github.com/repos/mvrck19/ddcbright/releases/latest
+ExecStart=/bin/mv /var/lib/bright-release/release.json.new /var/lib/bright-release/release.json
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bright-release
+ProtectHome=true
+PrivateTmp=true
+EOF
+cat > /etc/systemd/system/bright-release.timer <<'EOF'
+[Unit]
+Description=Fetch DDCBright's latest release details every hour
+
+[Timer]
+# GitHub answers 60 requests an hour per address without a login; this uses one of them
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now bright-release.timer >/dev/null 2>&1
+# Fetched now too, so a new release shows straight after a deploy; the page works without it
+systemctl start bright-release.service || echo "couldn't fetch DDCBright's release from GitHub; the timer tries again" >&2
+
 echo "== Caddy"
 install -d -m 755 /etc/caddy/sites
 if [ -e /etc/caddy/sites/panoulis.caddy ]; then cp /etc/caddy/sites/panoulis.caddy /etc/caddy/sites/panoulis.caddy.old; fi
@@ -111,6 +149,13 @@ install -o root -g caddy -m 640 sites.caddy /etc/caddy/sites/panoulis.caddy
 cat > /etc/caddy/main.caddy.new <<'EOF'
 # Caddy's entry point (see /etc/systemd/system/caddy.service.d/sites.conf):
 # the jobs board's file, which jobs-login rewrites whole, and the other sites.
+{
+	# No record of visits: no site has an access log, and this drops Caddy's line for a failed
+	# request, which would hold the visitor's IP address and the address they asked for
+	log default {
+		exclude http.log.error
+	}
+}
 import /etc/caddy/Caddyfile
 import /etc/caddy/sites/*.caddy
 EOF
