@@ -1,0 +1,2 @@
+# A copy of Sentry's file, checked by its integrity hash in web/app.js: its bytes must not change
+web/sentry-*.min.js -text
