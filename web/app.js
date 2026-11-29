@@ -1,27 +1,45 @@
-// Error reporting loads in the background so it never delays the forecast. Errors from
-// before it arrives wait in `unsent`; if an ad blocker stops it, they're simply dropped.
+// Error reporting. Sentry's script (error reports only; a copy of browser.sentry-cdn.com/11.1.0/bundle.min.js
+// served from this site) loads only once something has gone wrong, so a normal visit sends nothing to
+// Sentry. Reports leave out the visitor's IP address, cookies, browser headers and the page's address
+// (it holds the place). Errors from before the script arrives wait in `unsent`; if an ad blocker stops
+// it, they're simply dropped.
 const isLocal = ['localhost', '127.0.0.1'].includes(location.hostname);
-let sentryReady = false;
+let sentry = 'not loaded';  // then 'loading', then 'ready'
 const unsent = [];
-const report = (err, step) => (sentryReady
-  ? Sentry.captureException(err, { tags: { step } })
-  : unsent.push([err, step]));
 
-document.head.append(Object.assign(document.createElement('script'), {
-  src: 'https://browser.sentry-cdn.com/11.1.0/bundle.tracing.min.js',
-  integrity: 'sha384-2wFCZVEMgV3bEAFuxyGPq6RUOy0fqw5cagFjTgPf51ZCn2eMSidU68Yc3ZHS5d29',
-  crossOrigin: 'anonymous',
-  onload() {
-    Sentry.init({
-      dsn: 'https://dbb08a295a5c0eaedaf0122102d72c08@o4512168525037568.ingest.de.sentry.io/4512179761840208',
-      environment: isLocal ? 'development' : 'production',
-      integrations: [Sentry.browserTracingIntegration()],
-      tracesSampleRate: isLocal ? 1.0 : 0.2,
-    });
-    sentryReady = true;
-    unsent.splice(0).forEach(([err, step]) => report(err, step));
-  },
-}));
+function report(err, step) {
+  if (sentry === 'ready') {
+    Sentry.captureException(err, { tags: { step } });
+    return;
+  }
+  unsent.push([err, step]);
+  if (sentry === 'not loaded') loadSentry();
+}
+
+function loadSentry() {
+  sentry = 'loading';
+  document.head.append(Object.assign(document.createElement('script'), {
+    src: 'sentry-11.1.0.min.js',
+    integrity: 'sha384-7jVVfAvaX3y852Rk6WDz/q+lduPMR5XC9J+uN/EqtsaGfvOiHiMtNQuv+kkrguU7',
+    onload() {
+      Sentry.init({
+        dsn: 'https://dbb08a295a5c0eaedaf0122102d72c08@o4512168525037568.ingest.de.sentry.io/4512179761840208',
+        environment: isLocal ? 'development' : 'production',
+        // Sentry's own default is to collect all of these; userInfo also covers the IP address
+        dataCollection: { userInfo: false, cookies: false, httpHeaders: false, urlQueryParams: false },
+        // No visit-counting sessions: only the error itself is sent
+        integrations: defaults => defaults.filter(integration => integration.name !== 'BrowserSession'),
+        maxBreadcrumbs: 0,  // the trail of earlier requests would carry the place's coordinates
+        beforeSend(event) {  // the page's address without the place (Sentry keeps it despite urlQueryParams)
+          if (event.request?.url) event.request.url = location.origin + location.pathname;
+          return event;
+        },
+      });
+      sentry = 'ready';
+      unsent.splice(0).forEach(([err, step]) => report(err, step));
+    },
+  }));
+}
 
 // The model-comparison API (weather_api.py): its own uvicorn locally, the same address when hosted
 const API_URL = isLocal ? 'http://127.0.0.1:8000' : '';

@@ -108,9 +108,9 @@ try {
     Copy-Item 'pyproject.toml', 'weather_api.py', 'weather_model_accuracy.py' $api
     # Only what each page serves: no tests, node_modules or drafts
     $sites = @{
-        weather = @{ From = (Join-Path $repo 'web'); Files = @('index.html', 'app.js', 'fonts') }
+        weather = @{ From = (Join-Path $repo 'web'); Files = @('index.html', 'app.js', 'fonts', 'sentry-11.1.0.min.js') }
         run     = @{ From = $RunningSite; Files = @('index.html', 'app.js', 'rules.js', 'fonts') }
-        home    = @{ From = $Homepage; Files = @('index.html', 'img') }
+        home    = @{ From = $Homepage; Files = @('index.html', 'privacy.html', 'img', 'fonts') }
         bright  = @{ From = (Join-Path $Ddcbright 'docs'); Files = @('index.html', 'img') }
     }
     foreach ($name in $sites.Keys) {
@@ -149,10 +149,17 @@ run.$Domain {
 	file_server
 }
 
+# DDCBright, with the latest release's details that this server fetches from GitHub (see setup.sh)
 bright.$Domain {
 	encode zstd gzip
-	root * /srv/sites/bright
-	file_server
+	handle /release.json {
+		root * /var/lib/bright-release
+		file_server
+	}
+	handle {
+		root * /srv/sites/bright
+		file_server
+	}
 }
 "@
     $tgz = Join-Path $tmp 'bundle.tgz'
@@ -171,12 +178,14 @@ bright.$Domain {
     Step 'Checking the addresses'
     $checks = [ordered]@{
         "https://$Domain/"                                            = '200'
+        "https://$Domain/privacy.html"                                = '200'
         "https://www.$Domain/"                                        = '301'
         "https://weather.$Domain/"                                    = '200'
         "https://weather.$Domain/hourly-forecast?lat=37.98&lon=23.73" = '200'
         "https://weather.$Domain/calendar.ics?name=Athens&lat=37.98&lon=23.73&e=20261202T080000Z/20261202T120000Z/10/11/13" = '200'
         "https://run.$Domain/"                                        = '200'
         "https://bright.$Domain/"                                     = '200'
+        "https://bright.$Domain/release.json"                         = '200'
         "https://jobs.$Domain/"                                       = '401'  # the jobs board, still behind its login
     }
     $failed = @()

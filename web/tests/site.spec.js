@@ -55,7 +55,7 @@ const isGeocoding = url => url.hostname === 'geocoding-api.open-meteo.com';
 const isForecast = url => url.hostname === 'api.open-meteo.com';
 const isRankingApi = url => url.port === '8000' && url.pathname === '/best-model';
 const isSentryIngest = url => url.hostname.endsWith('.sentry.io');
-const isSentryScript = url => url.hostname === 'browser.sentry-cdn.com';
+const isSentryScript = url => url.pathname === '/sentry-11.1.0.min.js';
 
 test.beforeEach(async ({ page }) => {
   // Never send test events to the real Sentry project
@@ -128,35 +128,22 @@ test.describe('with mocked Open-Meteo', () => {
     await expect(page.locator('#status')).toHaveText("Couldn't load the forecast. Check your connection and try again.");
   });
 
-  test('a failed forecast is reported to Sentry', async ({ page }) => {
+  test('a failed forecast is reported to Sentry, without the visitor IP address or place', async ({ page }) => {
     await page.route(isForecast, r => r.abort());
     const sent = page.waitForRequest(req =>
       isSentryIngest(new URL(req.url())) && (req.postData() || '').includes('"step":"forecast"'));
     await page.goto('/?lat=51.51&lon=-0.13&name=London');
-    await sent;
+    const report = (await sent).postData();
+    expect(report).toContain('"infer_ip":"never"');  // Sentry doesn't work out or keep the IP address
+    expect(report).not.toContain('{{auto}}');
+    expect(report).not.toMatch(/lat=|latitude|London/);  // nor the place, from any address
   });
 
   test('the site still works when Sentry is blocked', async ({ page }) => {
     await page.route(isSentryScript, r => r.abort());  // what an ad blocker does
-    await page.goto('/?lat=51.51&lon=-0.13&name=London%2C+England%2C+United+Kingdom');
-    await expectLondonForecast(page);
-  });
-
-  test('a slow Sentry CDN does not delay the forecast', async ({ page }) => {
-    await page.route(isSentryScript, async r => {
-      await new Promise(done => setTimeout(done, 5000));
-      await r.continue();
-    });
-    await page.goto('/?lat=51.51&lon=-0.13&name=London', { waitUntil: 'commit' });  // don't wait for page load
-    await expect(page.locator('#days li')).toHaveCount(7, { timeout: 2000 });
-  });
-
-  test('a failure is still reported once Sentry has loaded', async ({ page }) => {
     await page.route(isForecast, r => r.abort());
-    const sent = page.waitForRequest(req =>
-      isSentryIngest(new URL(req.url())) && (req.postData() || '').includes('"step":"forecast"'));
     await page.goto('/?lat=51.51&lon=-0.13&name=London');
-    await sent;
+    await expect(page.locator('#status')).toHaveText("Couldn't load the forecast. Check your connection and try again.");
   });
 
   test('makes no requests to Google (visitor IPs stay private)', async ({ page }) => {
@@ -187,6 +174,17 @@ test.describe('switching to the most accurate models', () => {
     });
     await page.goto('/?lat=51.51&lon=-0.13&name=London');
   }
+
+  test('a normal visit sends nothing to Sentry', async ({ page }) => {
+    const sentry = [];
+    page.on('request', req => {
+      const url = new URL(req.url());
+      if (isSentryScript(url) || isSentryIngest(url)) sentry.push(req.url());
+    });
+    await open(page);
+    await expect(page.locator('#source')).toContainText('most accurate');
+    expect(sentry).toEqual([]);
+  });
 
   test('each day comes from the models most accurate that many days ahead', async ({ page }) => {
     await open(page);
