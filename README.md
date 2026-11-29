@@ -182,6 +182,10 @@ The answer names the period compared and the referee, then for each days ahead (
 
 `GET /hourly-forecast?lat=51.51&lon=-0.13&forecast_days=7` gives the coming days hour by hour, built from those winners: each day's temperature, rain (with the weather code) and wind come from the models judged best that many days ahead, humidity and day/night from the blend. It also returns the place's time zone, which models supplied each day (`by_day`) and the period they were judged on. The running site ([running_hours_web](https://github.com/mvrck19/running_hours_web)) uses it.
 
+`GET /calendar.ics?name=Athens&lat=37.98&lon=23.73&e=20261202T080000Z/20261202T120000Z/10/11/13` is a calendar file with the running site's good times (one `e` per time: start and end in UTC, heat-stress low and high in °C, strongest wind in km/h; `download=1` sends it as a file to save). Safari on iPhone only offers "Add to Calendar" for a calendar file from an https address, so the running site links here. It's built from those structured values only, so it can't serve arbitrary calendar content.
+
+**Privacy:** the API keeps nothing about visitors. On the server it runs without access logs, so coordinates are never stored with an IP address.
+
 Or as a container: `docker build -t idcweather-api . && docker run -p 8000:8000 idcweather-api`.
 CI builds, smoke-tests and publishes the image to `ghcr.io/mvrck19/idcweather-api` on every push to `master`.
 
@@ -193,7 +197,7 @@ https://weather.panoulis.dev (the page and the API), https://run.panoulis.dev (t
 
 It checks that every address points to the server, uploads the API and the three sites, and checks each address. On the server ([deploy/lightsail/setup.sh](deploy/lightsail/setup.sh)):
 
-- **API:** `weather-api.service`, as the user `weather`, on 127.0.0.1:8090; each release in `/opt/weather/releases/` with its own Python venv, `/opt/weather/current` pointing to the live one (the previous one is kept). Logs: `sudo journalctl -u weather-api -f`.
+- **API:** `weather-api.service`, as the user `weather`, on 127.0.0.1:8090; each release in `/opt/weather/releases/` with its own Python venv, `/opt/weather/current` pointing to the live one (the previous one is kept). No access log (it would keep visitors' IPs with their coordinates); start-up and errors only: `sudo journalctl -u weather-api -f`.
 - **Sites:** `/srv/sites/{weather,run,bright,home}`.
 - **Caddy:** starts from `/etc/caddy/main.caddy`, which imports the jobs board's `/etc/caddy/Caddyfile` (rewritten by its `jobs-login`) and `/etc/caddy/sites/panoulis.caddy` (these sites).
 

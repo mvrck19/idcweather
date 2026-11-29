@@ -155,3 +155,68 @@ def test_hourly_forecast_outage_returns_503(open_meteo):
 def test_other_sites_can_call_it(open_meteo):
     res = client.get("/best-model", params=PARAMS, headers={"Origin": "https://weather.example.com"})
     assert res.headers["access-control-allow-origin"] == "*"
+
+
+# --- Calendar files for the running site ----------------------------------------------------
+
+GOOD_TIME = "20261202T080000Z/20261202T120000Z/10/11/13"
+
+
+def calendar(**params):
+    return client.get("/calendar.ics", params={"name": "Athens, Attica, Greece", "lat": 37.98, "lon": 23.73,
+                                               "e": GOOD_TIME, **params})
+
+
+def test_calendar_file_opens_as_a_calendar():
+    """Safari on iPhone offers "Add to Calendar" only for text/calendar from an https address."""
+    with responses.RequestsMock():  # no upstream calls: everything comes from the address
+        res = calendar()
+    assert res.status_code == 200
+    assert res.headers["content-type"] == "text/calendar; charset=utf-8"
+    assert res.headers["content-disposition"] == 'inline; filename="run-athens.ics"'
+    assert res.headers["cache-control"] == "no-store"
+    text = res.text
+    assert text.startswith("BEGIN:VCALENDAR\r\n") and text.endswith("END:VCALENDAR\r\n")
+    assert "DTSTART:20261202T080000Z\r\n" in text and "DTEND:20261202T120000Z\r\n" in text
+    assert "SUMMARY:Run in Athens\r\n" in text
+    assert "LOCATION:Athens\\, Attica\\, Greece\r\n" in text  # commas escaped
+    assert "TRANSP:TRANSPARENT\r\n" in text  # free time
+    assert "UID:20261202T080000Z-37.98-23.73@run.panoulis.dev\r\n" in text
+    unfolded = text.replace("\r\n ", "")
+    assert "heat-stress 10–11°\\, wind up to 13 km/h\\, dry" in unfolded
+    assert "https://run.panoulis.dev/?lat=37.98&lon=23.73&name=Athens%2C+Attica%2C+Greece&run=1" in unfolded
+    assert all(len(line.encode()) <= weather_api.ICS_LINE_OCTETS for line in text.split("\r\n"))  # folded
+
+
+def test_calendar_file_with_several_times_as_a_download():
+    res = client.get("/calendar.ics", params={"name": "Athens", "lat": 37.98, "lon": 23.73, "run": 2, "daylight": True,
+                                              "download": True,
+                                              "e": [GOOD_TIME, "20261203T060000Z/20261203T090000Z/12/12/9"]})
+    assert res.status_code == 200
+    assert res.headers["content-disposition"] == 'attachment; filename="runs-athens.ics"'
+    assert res.text.count("BEGIN:VEVENT") == 2
+    assert "heat-stress 12°" in res.text  # one value when low and high match
+    assert "run=2&daylight=1" in res.text.replace("\r\n ", "")
+
+
+def test_calendar_file_for_your_location():
+    res = calendar(name="Your location")
+    assert "SUMMARY:Run\r\n" in res.text
+    assert "LOCATION:37.98\\, 23.73\r\n" in res.text
+    assert res.headers["content-disposition"] == 'inline; filename="run-here.ics"'
+
+
+@pytest.mark.parametrize("bad", [
+    "20261202T080000Z/20261202T080000Z/10/11/13",  # ends when it starts
+    "20261202T080000Z/20261202T120000Z/12/10/13",  # heat-stress low above high
+    "BEGIN:VEVENT",                                # not a good time at all
+    "20261202T080000Z/20261202T120000Z/10/11/13/extra",
+])
+def test_calendar_file_refuses_anything_but_good_times(bad):
+    assert calendar(e=bad).status_code == 422
+
+
+def test_calendar_file_limits():
+    assert calendar(e=[GOOD_TIME] * (weather_api.MAX_EVENTS + 1)).status_code == 422
+    assert calendar(name="x" * (weather_api.PLACE_NAME_MAX + 1)).status_code == 422
+    assert client.get("/calendar.ics", params={"name": "Athens", "lat": 37.98, "lon": 23.73}).status_code == 422

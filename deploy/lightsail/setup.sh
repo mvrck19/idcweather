@@ -54,7 +54,8 @@ Wants=network-online.target
 [Service]
 User=weather
 WorkingDirectory=/opt/weather/current/app
-ExecStart=/opt/weather/current/venv/bin/uvicorn weather_api:app --host 127.0.0.1 --port $PORT --proxy-headers
+# No access log: it would keep each visitor's IP address with the coordinates they looked up
+ExecStart=/opt/weather/current/venv/bin/uvicorn weather_api:app --host 127.0.0.1 --port $PORT --no-access-log
 Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=on-failure
 RestartSec=5

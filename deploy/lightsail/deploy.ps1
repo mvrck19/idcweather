@@ -133,7 +133,7 @@ www.$Domain {
 # The weather page, with its API on the same address
 weather.$Domain {
 	encode zstd gzip
-	@api path /best-model /hourly-forecast /docs /openapi.json
+	@api path /best-model /hourly-forecast /calendar.ics /docs /openapi.json
 	handle @api {
 		reverse_proxy 127.0.0.1:8090
 	}
@@ -174,6 +174,7 @@ bright.$Domain {
         "https://www.$Domain/"                                        = '301'
         "https://weather.$Domain/"                                    = '200'
         "https://weather.$Domain/hourly-forecast?lat=37.98&lon=23.73" = '200'
+        "https://weather.$Domain/calendar.ics?name=Athens&lat=37.98&lon=23.73&e=20261202T080000Z/20261202T120000Z/10/11/13" = '200'
         "https://run.$Domain/"                                        = '200'
         "https://bright.$Domain/"                                     = '200'
         "https://jobs.$Domain/"                                       = '401'  # the jobs board, still behind its login
